@@ -42,12 +42,16 @@ def probe_upstream_abi():
         'const uint64_t abi_hle_force_size = sizeof(hle_force_ent);\n'
         'const uint64_t abi_hle_force_fn_off = offsetof(hle_force_ent, fn);\n'
     )
+    stub_gp = OUT_DIR / "game_profile.h"
+    stub_gp.write_text("#pragma once\n")
     run([
         "xcrun", "-sdk", "iphoneos", "clang", "-arch", "arm64",
         "-miphoneos-version-min=16.0", "-std=gnu11", "-O2", "-S",
+        f"-I{OUT_DIR}",
         f"-I{NXNATIVE_DIR / 'dm' / 'host'}",
         str(probe_c), "-o", str(probe_s),
     ])
+    stub_gp.unlink(missing_ok=True)
     asm = probe_s.read_text()
     vals = {}
     for sym in [
