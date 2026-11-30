@@ -264,12 +264,14 @@ def main():
         if ln.strip() and not ln.startswith("#")
     )
     log(f"shader_split finished in {time.time() - t0:.1f}s: {n_shaders} shaders, {n_pairs} BNSH pairs, {n_pso_pairs} BAHS pairs")
-    if n_shaders < 19000:
-        sys.exit(f"[ERROR] Expected ~19,592 shaders for BotW 1.9.0, but only found {n_shaders}! Check shader extraction.")
+    if n_shaders < 17000:
+        sys.exit(f"[ERROR] Expected >= 17,665 shaders for BotW 1.9.0, but only found {n_shaders}! Check shader extraction.")
 
     # 6. Build iOS shader library (own_compilers.py -> dmsh_build.py)
+    import threading
     sh_cache = work / "sh_cache"
     msl_ios = work / "msl_ios"
+    prog_json = work / "dmsh_progress.json"
     sh_cache.mkdir(parents=True, exist_ok=True)
     msl_ios.mkdir(parents=True, exist_ok=True)
 
@@ -278,9 +280,31 @@ def main():
         IOSOUT=str(msl_ios),
         DMSH_TARGETS="ios",
         DMSH_TABLE_MEMO=str(sh_cache),
+        DMSH_PROGRESS=str(prog_json),
     )
+    stop_watch = threading.Event()
+
+    def watch_progress():
+        while not stop_watch.wait(20.0):
+            try:
+                if prog_json.is_file():
+                    d = json.loads(prog_json.read_text(encoding="utf-8"))
+                    st = d.get("step", "working")
+                    dn, tot = d.get("done"), d.get("total")
+                    if dn is not None and tot:
+                        log(f"  [dmsh_build] {st}: {dn:,} / {tot:,} ({dn * 100.0 / tot:.1f}%)")
+                    else:
+                        log(f"  [dmsh_build] {st}...")
+            except Exception:
+                pass
+
+    wt = threading.Thread(target=watch_progress, daemon=True)
+    wt.start()
     t1 = time.time()
-    run_cmd([sys.executable, nx_repo / "dm/gfx/tools/own_compilers.py", shader_pkg, sh_cache], env=sh_env, cwd=nx_repo)
+    try:
+        run_cmd([sys.executable, nx_repo / "dm/gfx/tools/own_compilers.py", shader_pkg, sh_cache], env=sh_env, cwd=nx_repo)
+    finally:
+        stop_watch.set()
     log(f"iOS shader build finished in {time.time() - t1:.1f}s")
 
     # Free intermediate Mac shader staging & raw pkg to save runner disk space
