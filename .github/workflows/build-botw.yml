@@ -1,0 +1,119 @@
+name: Build BotW Upstream Core IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      pso_gpus:
+        description: "离线 Metal 4 管线库 GPU 架构 (iPhone 18 Pro Max 填 g19p；17 Pro Max 填 g18p；同时兼容填 g19p,g18p)"
+        required: true
+        default: "g19p"
+        type: string
+      release_tag:
+        description: "存放 botw_input.enc 的 Release 标签名"
+        required: true
+        default: "input-v1"
+        type: string
+      delete_input_after_download:
+        description: "云端读取完 botw_input.enc 后自动删除该 Release 附件（推荐勾选）"
+        required: true
+        default: true
+        type: boolean
+      lang:
+        description: "默认游戏语言 (留空则沿用原包设置，或填 zh-Hans / zh-Hant / ja / en-US)"
+        required: false
+        default: ""
+        type: string
+      bundle_id:
+        description: "自定义 Bundle ID (留空则自动沿用原 IPA 的 Bundle ID 以保留存档)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  build-core-ipa:
+    name: Build BotW Core IPA (xcode-27 + latest nxnative)
+    runs-on: xcode-27
+    timeout-minutes: 240
+    steps:
+      - name: Checkout builder scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Clone latest upstream seedds/nxnative
+        run: |
+          git clone --depth=1 https://github.com/seedds/nxnative.git "$RUNNER_TEMP/nxnative"
+          git -C "$RUNNER_TEMP/nxnative" log -n 1 --oneline
+
+      - name: Install Xcode 27.2 MetalToolchain & build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          xcodebuild -downloadComponent MetalToolchain
+          xcodebuild -version
+          xcrun metal --version
+          pkgs=()
+          for cmd in xcodegen zstd glslangValidator; do
+            command -v "$cmd" >/dev/null 2>&1 || {
+              case "$cmd" in
+                glslangValidator) pkgs+=(glslang) ;;
+                *) pkgs+=("$cmd") ;;
+              esac
+            }
+          done
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            brew install "${pkgs[@]}"
+          fi
+          python3 "$RUNNER_TEMP/nxnative/dm/gfx/tools/own_compilers.py" --check-metal
+
+      - name: Set up Python 3.14 & dependencies
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Install Python packages
+        run: |
+          python -m pip install lz4 "capstone>=5,<6" fonttools zbic
+
+      - name: Download encrypted input bundle from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          CLEANUP: ${{ inputs.delete_input_after_download }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl"
+          gh release download "$TAG" -R "${{ github.repository }}" --pattern "botw_input.enc" --dir "$RUNNER_TEMP/dl"
+          ls -lh "$RUNNER_TEMP/dl/botw_input.enc"
+          if [ "$CLEANUP" = "true" ]; then
+            echo "Deleting temporary input release $TAG after download..."
+            gh release delete "$TAG" -R "${{ github.repository }}" --cleanup-tag --yes || true
+          fi
+
+      - name: Build & encrypt BotW Core IPA
+        env:
+          BOTW_AES_KEY: ${{ secrets.BOTW_AES_KEY }}
+          NXNATIVE_DIR: ${{ runner.temp }}/nxnative
+          INPUT_ENC: ${{ runner.temp }}/dl/botw_input.enc
+          WORK_DIR: ${{ runner.temp }}/botw_work
+          OUTPUT_ENC: ${{ runner.temp }}/out/BotW_Core_Upstream.ipa.enc
+          PSO_GPUS: ${{ inputs.pso_gpus }}
+          BUNDLE_ID_OVERRIDE: ${{ inputs.bundle_id }}
+          LANG_OVERRIDE: ${{ inputs.lang }}
+        run: |
+          if [ -z "$BOTW_AES_KEY" ]; then
+            echo "::error::Repository Secret BOTW_AES_KEY is not set! Add it in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          python scripts/ci_build_core_ipa.py
+
+      - name: Upload encrypted Core IPA artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: BotW_Core_Upstream
+          path: ${{ runner.temp }}/out/BotW_Core_Upstream.ipa.enc
+          retention-days: 3
