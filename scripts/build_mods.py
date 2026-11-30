@@ -43,7 +43,7 @@ def probe_upstream_abi():
         'const uint64_t abi_hle_force_fn_off = offsetof(hle_force_ent, fn);\n'
     )
     stub_gp = OUT_DIR / "game_profile.h"
-    stub_gp.write_text("#pragma once\n")
+    stub_gp.write_text("#pragma once\n#define DM_GAME_MEM_ALIAS 0\n")
     run([
         "xcrun", "-sdk", "iphoneos", "clang", "-arch", "arm64",
         "-miphoneos-version-min=16.0", "-std=gnu11", "-O2", "-S",
