@@ -1,0 +1,87 @@
+#include "FlyingRaijinCore.h"
+#include <assert.h>
+#include <stdio.h>
+
+static FRFrame frame(uint64_t now,float x,float y,float z,uint64_t held) {
+    return (FRFrame){.now=now,.session=1,.position={x,y,z},.held=held,
+                     .allowed=true,.selected=true};
+}
+static FRCore initial(void) {
+    FRCore s={0};FRUpdate(&s,frame(1,0,0,0,0));return s;
+}
+static void place(FRCore *s) {
+    FRResult r=FRUpdate(s,frame(2,0,0,0,FR_BUTTON_L));
+    assert(r.command==FR_PLACE && !s->hasAnchor);
+    assert(FRAcknowledgePlacement(s,r.ticket,2,true));
+    assert(s->hasAnchor);FRUpdate(s,frame(3,0,0,0,0));
+}
+int main(void) {
+    float input[12]={0,0,1,100,0,1,0,200,-1,0,0,300},output[12];
+    assert(FRUprightTransform(output,input,(FRVec3){4,5,6}));
+    assert(output[2]==1 && output[8]==-1 && output[3]==4 && output[7]==5 && output[11]==6);
+    float wall[12]={1,0,0,0,0,0,1,0,0,-1,0,0};
+    assert(FRUprightTransform(output,wall,(FRVec3){0,0,0}));
+    assert(output[0]==1 && output[5]==1 && output[10]==1);
+    input[0]=NAN;assert(!FRUprightTransform(output,input,(FRVec3){0,0,0}));
+    puts("PASS: native warp matrix keeps horizontal facing, removes climb/glide tilt and rejects non-finite transforms");
+    FRCore s=initial();place(&s);
+    FRResult r=FRUpdate(&s,frame(4,48,64,0,FR_BUTTON_L));
+    assert(r.command==FR_QUEUE_WARP); /* exact 80m sphere boundary */
+    uint64_t ticket=r.ticket;
+    r=FRUpdate(&s,frame(5,48,64,0,FR_BUTTON_L));
+    assert(r.command==FR_NONE && s.pending && s.anchor.x==0);
+    FRFrame f=frame(6,0,0,0,FR_BUTTON_L);f.syncConfirmed=true;
+    f.syncTicket=ticket+1;r=FRUpdate(&s,f);assert(r.command==FR_NONE);
+    f.now=7;f.syncTicket=ticket;f.position.x=1;
+    r=FRUpdate(&s,f);assert(r.command==FR_NONE); /* wrong readback */
+    f.now=8;f.position.x=0;r=FRUpdate(&s,f);
+    assert(r.command==FR_SWAP_CONFIRMED && s.anchor.x==48 && s.anchor.y==64);
+    assert(s.created==8 && !s.pending);
+    r=FRUpdate(&s,frame(9,0,0,0,FR_BUTTON_L));assert(r.command==FR_NONE);
+    FRUpdate(&s,frame(10,0,0,0,0));
+    r=FRUpdate(&s,frame(11,0,0,0,FR_BUTTON_L));
+    assert(r.command==FR_QUEUE_WARP && r.destination.x==48 && r.destination.y==64);
+    puts("PASS: exact 3D radius, passive fresh edge, queue is not success, ticket/readback checks, bidirectional swap");
+
+    s=initial();place(&s);
+    r=FRUpdate(&s,frame(FR_LIFETIME_NS+1,0,0,0,0));assert(!r.anchorCleared);
+    r=FRUpdate(&s,frame(FR_LIFETIME_NS+2,0,0,0,0));
+    assert(r.anchorCleared && !s.hasAnchor && r.reason==FR_REASON_TIME);
+    s=initial();place(&s);
+    r=FRUpdate(&s,frame(4,0,80.001f,0,FR_BUTTON_L));
+    assert(r.anchorCleared && r.reason==FR_REASON_DISTANCE && r.command==FR_PLACE);
+    assert(!s.hasAnchor);assert(FRAcknowledgePlacement(&s,r.ticket,4,true));
+    assert(s.anchor.y==80.001f);
+    puts("PASS: exact 60s lifetime and automatic 3D distance expiry, followed by fresh local placement");
+
+    s=initial();place(&s);f=frame(4,5,0,0,FR_BUTTON_L);f.allowed=false;
+    r=FRUpdate(&s,f);assert(r.command==FR_NONE);
+    f.now=5;f.allowed=true;r=FRUpdate(&s,f);assert(r.command==FR_NONE);
+    FRUpdate(&s,frame(6,5,0,0,0));r=FRUpdate(&s,frame(7,5,0,0,FR_BUTTON_L));
+    assert(r.command==FR_QUEUE_WARP);
+    f=frame(8,5,0,0,0);f.allowed=false;r=FRUpdate(&s,f);
+    assert(r.cancelOwnedWarp && !s.pending && s.hasAnchor);
+    s=initial();f=frame(2,0,0,0,FR_BUTTON_L);f.selected=false;
+    r=FRUpdate(&s,f);assert(r.command==FR_NONE);
+    f.now=3;f.selected=true;r=FRUpdate(&s,f);assert(r.command==FR_NONE);
+    puts("PASS: disabled/unselected edges cannot become deferred skill presses; disabled pending warp requests cancellation");
+
+    s=initial();place(&s);r=FRUpdate(&s,frame(4,10,0,0,FR_BUTTON_L));
+    assert(FRRejectQueue(&s,r.ticket));assert(!s.pending && s.hasAnchor);
+    FRUpdate(&s,frame(5,10,0,0,0));r=FRUpdate(&s,frame(6,10,0,0,FR_BUTTON_L));
+    assert(r.command==FR_QUEUE_WARP);
+    for(unsigned i=0;i<FR_MAX_PENDING_TICKS;i++)r=FRUpdate(&s,frame(7+i,10,0,0,0));
+    assert(r.cancelOwnedWarp && !s.pending && s.hasAnchor);
+    puts("PASS: rejected/timed-out queue retains the original anchor and cannot manufacture a successful swap");
+
+    s=initial();r=FRUpdate(&s,frame(2,0,0,0,FR_BUTTON_L));
+    assert(!FRAcknowledgePlacement(&s,r.ticket,2,false));assert(!s.hasAnchor);
+    s=initial();place(&s);f=frame(4,NAN,0,0,0);r=FRUpdate(&s,f);
+    assert(r.anchorCleared && !s.hasAnchor);
+    s=initial();place(&s);f=frame(4,0,0,0,0);f.session=2;r=FRUpdate(&s,f);
+    assert(r.anchorCleared && !s.hasAnchor);
+    s=initial();place(&s);r=FRUpdate(&s,frame(1,0,0,0,0));
+    assert(r.anchorCleared && r.reason==FR_REASON_CLOCK);
+    puts("PASS: rejected coordinates, NaN positions, player/scene changes and clock rollback never leave usable stale anchors");
+    return 0;
+}
