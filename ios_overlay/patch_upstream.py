@@ -309,7 +309,8 @@ def patch_build_ipa_sh(build_sh: Path):
         'else [ -n "$V" ] && lib_has "$MSL_IOS/b-$V" || die'
     )
     assert slim_old in text, "NVN shader library check not found in build_ipa.sh"
-    text = text.replace(slim_old, slim_new, 1)    build_sh.write_text(text, encoding="utf-8")
+    text = text.replace(slim_old, slim_new, 1)
+    build_sh.write_text(text, encoding="utf-8")
     print("[overlay] Patched build_ipa.sh for DM_SLIM_SHELL=YES")
 
 
