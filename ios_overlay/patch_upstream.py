@@ -310,6 +310,18 @@ def patch_build_ipa_sh(build_sh: Path):
     )
     assert slim_old in text, "NVN shader library check not found in build_ipa.sh"
     text = text.replace(slim_old, slim_new, 1)
+    app_anchor = '[ -n "$APP" ] && [ -d "$APP" ] || die "no built app"; t "app: $APP"'
+    assert app_anchor in text, "app check line not found in build_ipa.sh"
+    app_strip = (
+        app_anchor
+        + '\nif [ "${DM_SLIM_SHELL:-NO}" = YES ]; then\n'
+        + '  BEFORE=$(nm "$APP/DmIOS" 2> /dev/null | wc -l | tr -d " ")\n'
+        + '  strip -x "$APP/DmIOS" 2> /dev/null || true\n'
+        + '  AFTER=$(nm "$APP/DmIOS" 2> /dev/null | wc -l | tr -d " ")\n'
+        + '  t "slim shell: stripped local symbols in DmIOS (nm lines $BEFORE -> $AFTER; exported mod globals kept by the exported_symbols_list link)"\n'
+        + 'fi'
+    )
+    text = text.replace(app_anchor, app_strip, 1)
     build_sh.write_text(text, encoding="utf-8")
     print("[overlay] Patched build_ipa.sh for DM_SLIM_SHELL=YES")
 
