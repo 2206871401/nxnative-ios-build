@@ -1,0 +1,6 @@
+# Only these 3 C host symbols remain exported in LC_SYMTAB so external
+# BotWCombatRush / BotWForwardSlide / BotWFlyingRaijin dylibs stay compatible.
+# All Swift classes, functions, and internal symbols are stripped in Release.
+_g_mod
+_g_nmod
+_dm_cheats_keys

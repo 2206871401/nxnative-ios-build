@@ -1,0 +1,152 @@
+name: Build BotW Slim Shell IPA (Offline License + External Resources)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "存放 botw_shell_input.enc 的 Release 标签名"
+        required: true
+        default: "shell-input-v1"
+        type: string
+      nxnative_commit:
+        description: "seedds/nxnative 提交版本（需与外部着色器包的 DMSH_CHAIN 一致）"
+        required: true
+        default: "cf43fe4"
+        type: string
+      strip_mode:
+        description: "符号剥离模式 (dylib_compat=隐藏所有Swift符号并保留3个C符号兼容dylib; all=彻底全剥离)"
+        required: true
+        default: "dylib_compat"
+        type: choice
+        options:
+          - dylib_compat
+          - all
+      shader_k1:
+        description: "64位十六进制 SHADER_K1（由本地 keygen.py 生成；留空则读取仓库 Secret SHADER_K1）"
+        required: false
+        default: ""
+        type: string
+      shader_k2:
+        description: "64位十六进制 SHADER_K2（由本地 keygen.py 生成；留空则读取仓库 Secret SHADER_K2）"
+        required: false
+        default: ""
+        type: string
+      delete_input_after_download:
+        description: "云端读取完 botw_shell_input.enc 后自动删除临时 Release 附件"
+        required: true
+        default: true
+        type: boolean
+      bundle_id:
+        description: "自定义 Bundle ID（留空沿用原包 org.nxnative.01007ef00011e000）"
+        required: false
+        default: ""
+        type: string
+      verify_only:
+        description: "仅执行 Swift 语法与类型检查（不打包 IPA）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  build-slim-shell:
+    name: Build BotW Slim Shell IPA (xcode-27)
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Checkout builder & overlay sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Clone upstream seedds/nxnative at target commit
+        run: |
+          git clone --filter=blob:none https://github.com/seedds/nxnative.git "$RUNNER_TEMP/nxnative"
+          git -C "$RUNNER_TEMP/nxnative" checkout "${{ inputs.nxnative_commit }}"
+          git -C "$RUNNER_TEMP/nxnative" log -n 1 --oneline
+
+      - name: Verify Swift overlay compilation (dry-run)
+        if: ${{ inputs.verify_only }}
+        run: |
+          SHADER_K1="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+          SHADER_K2="5555555555555555555555555555555555555555555555555555555555555555" \
+          python3 ios_overlay/patch_upstream.py "$RUNNER_TEMP/nxnative" "${{ inputs.strip_mode }}"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun swiftc -typecheck \
+            -sdk "$SDK" \
+            -target arm64-apple-ios26.0 \
+            -swift-version 5 \
+            -import-objc-header "$RUNNER_TEMP/nxnative/dm/ios/Sources/DmIOS-Bridging-Header.h" \
+            -I "$RUNNER_TEMP/nxnative/dm/ios/Sources" \
+            -I "$RUNNER_TEMP/nxnative/dm/host" \
+            -I "$RUNNER_TEMP/nxnative/dm/gfx/nvn" \
+            "$RUNNER_TEMP/nxnative/dm/ios/Sources"/*.swift
+          echo "Swift typecheck PASSED on Xcode 27.2!"
+
+      - name: Ensure xcodegen is available
+        if: ${{ !inputs.verify_only }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          xcodebuild -version
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Set up Python 3.14 & fonttools
+        if: ${{ !inputs.verify_only }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Install fonttools
+        if: ${{ !inputs.verify_only }}
+        run: |
+          python -m pip install fonttools
+
+      - name: Download encrypted shell input from Release
+        if: ${{ !inputs.verify_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          CLEANUP: ${{ inputs.delete_input_after_download }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl"
+          gh release download "$TAG" -R "${{ github.repository }}" --pattern "botw_shell_input.enc" --dir "$RUNNER_TEMP/dl"
+          ls -lh "$RUNNER_TEMP/dl/botw_shell_input.enc"
+          if [ "$CLEANUP" = "true" ]; then
+            gh release delete "$TAG" -R "${{ github.repository }}" --cleanup-tag --yes || true
+          fi
+
+      - name: Build, strip & encrypt Slim Shell IPA
+        if: ${{ !inputs.verify_only }}
+        env:
+          BOTW_AES_KEY: ${{ secrets.BOTW_AES_KEY }}
+          SHADER_K1: ${{ inputs.shader_k1 != '' && inputs.shader_k1 || secrets.SHADER_K1 }}
+          SHADER_K2: ${{ inputs.shader_k2 != '' && inputs.shader_k2 || secrets.SHADER_K2 }}
+          STRIP_MODE: ${{ inputs.strip_mode }}
+          NXNATIVE_DIR: ${{ runner.temp }}/nxnative
+          INPUT_ENC: ${{ runner.temp }}/dl/botw_shell_input.enc
+          WORK_DIR: ${{ runner.temp }}/shell_work
+          OUTPUT_ENC: ${{ runner.temp }}/out/BotW_SlimShell_CN.ipa.enc
+          BUNDLE_ID_OVERRIDE: ${{ inputs.bundle_id }}
+        run: |
+          if [ -z "$BOTW_AES_KEY" ]; then
+            echo "::error::BOTW_AES_KEY Secret 未设置！"
+            exit 1
+          fi
+          if [ -z "$SHADER_K1" ] || [ -z "$SHADER_K2" ]; then
+            echo "::error::请先在本地运行 tools/keygen.py 生成 SHADER_K1 和 SHADER_K2，再填入触发参数或仓库 Secrets！"
+            exit 1
+          fi
+          python3 scripts/ci_build_shell_ipa.py
+
+      - name: Upload encrypted Slim Shell IPA artifact
+        if: ${{ !inputs.verify_only }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: BotW_SlimShell_CN
+          path: ${{ runner.temp }}/out/BotW_SlimShell_CN.ipa.enc
+          retention-days: 7

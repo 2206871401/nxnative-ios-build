@@ -1,2 +1,7 @@
+# Never commit local Ed25519 private keys or masks!
+private_key.pem
+*.pem
+public_mask.json
 __pycache__/
 *.pyc
+out_mods/
