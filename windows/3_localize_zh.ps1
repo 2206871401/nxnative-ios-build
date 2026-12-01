@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
   BotW Upstream iOS IPA — 启动设置界面 & 游戏内菜单简体中文化脚本
   不修改 DmIOS 主程序、不破坏三个 dylib 插件、不重压缩 17GB RomFS（约 20 秒完成）
@@ -11,15 +11,21 @@ Write-Host "  BotW iOS 新版启动器 & 游戏内菜单 简体中文化工具" 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
 
-$defaultBotwDir = Join-Path $env:USERPROFILE "Desktop\botw"
-$defaultIpa = Join-Path $defaultBotwDir "BotW_18PM_Upstream_60fps.ipa"
+$candidates = @(
+    "I:\botw\BotW_18PM_Upstream_60fps.ipa",
+    (Join-Path $env:USERPROFILE "Desktop\botw\BotW_18PM_Upstream_60fps.ipa")
+)
 
 $ipaPath = $null
-if (Test-Path -LiteralPath $defaultIpa) {
-    $ipaPath = $defaultIpa
-} else {
-    $ans = Read-Host "请输入要汉化的新版 IPA 完整路径（回车默认 $defaultIpa ）"
-    if ([string]::IsNullOrWhiteSpace($ans)) { $ipaPath = $defaultIpa } else { $ipaPath = $ans.Trim('"') }
+foreach ($c in $candidates) {
+    if (Test-Path -LiteralPath $c) {
+        $ipaPath = $c
+        break
+    }
+}
+if (-not $ipaPath) {
+    $ans = Read-Host "请输入要汉化的新版 IPA 完整路径（例如 I:\botw\BotW_18PM_Upstream_60fps.ipa）"
+    if ([string]::IsNullOrWhiteSpace($ans)) { $ipaPath = $candidates[0] } else { $ipaPath = $ans.Trim('"') }
 }
 
 if (-not (Test-Path -LiteralPath $ipaPath)) {
