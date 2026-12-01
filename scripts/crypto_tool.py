@@ -37,7 +37,7 @@ def encrypt_file(in_path: str, out_path: str, password: str):
     iv = secrets.token_bytes(16)
     aes_key, mac_key = derive_keys(password, salt)
 
-    tmp_ct = out_path + ".ct.tmp"
+    tmp_ct = str(out_path) + ".ct.tmp"
     try:
         subprocess.run(
             [
@@ -95,7 +95,7 @@ def decrypt_file(in_path: str, out_path: str, password: str):
     if not hmac.compare_digest(mac.digest(), expected_tag):
         sys.exit("[ERROR] HMAC-SHA256 verification failed! Check that Secret BOTW_AES_KEY matches botw_aes_key.txt and upload is complete.")
 
-    tmp_ct = out_path + ".ct.tmp"
+    tmp_ct = str(out_path) + ".ct.tmp"
     try:
         with open(in_path, "rb") as fin, open(tmp_ct, "wb") as fct:
             fin.seek(40)
