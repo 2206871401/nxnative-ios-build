@@ -397,6 +397,7 @@ enum StreamZipArchive {
                 if rc == Z_OK {
                     defer { deflateEnd(&zs) }
                     var chunk = [UInt8](repeating: 0, count: 65536)
+                    let chunkCapacity = chunk.count
                     plain.withUnsafeBytes { inRaw in
                         zs.next_in = UnsafeMutablePointer(mutating: inRaw.baseAddress?.assumingMemoryBound(to: Bytef.self))
                         zs.avail_in = uInt(plain.count)
@@ -404,9 +405,9 @@ enum StreamZipArchive {
                         while status == Z_OK {
                             chunk.withUnsafeMutableBytes { outRaw in
                                 zs.next_out = outRaw.baseAddress?.assumingMemoryBound(to: Bytef.self)
-                                zs.avail_out = uInt(chunk.count)
+                                zs.avail_out = uInt(chunkCapacity)
                                 status = deflate(&zs, Z_FINISH)
-                                let got = chunk.count - Int(zs.avail_out)
+                                let got = chunkCapacity - Int(zs.avail_out)
                                 if got > 0, let base = outRaw.baseAddress {
                                     compData.append(base.assumingMemoryBound(to: UInt8.self), count: got)
                                 }
