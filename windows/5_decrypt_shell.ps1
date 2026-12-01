@@ -66,14 +66,20 @@ public static class BotwShellDecryptor
         using (FileStream fsIn = new FileStream(inFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
         {
             if (fsIn.Length < 4 + 16 + 16 + 16 + 32) throw new InvalidDataException("Encrypted file too small");
-            byte[] hdr = new byte[36];
-            if (fsIn.Read(hdr, 0, 36) != 36) throw new EndOfStreamException();
-            if (hdr[0] != (byte)'N' || hdr[1] != (byte)'X' || hdr[2] != (byte)'E' || hdr[3] != (byte)'1')
-                throw new InvalidDataException("Invalid magic header");
+            byte[] hdr = new byte[40];
+            int got0 = 0;
+            while (got0 < 40) { int r0 = fsIn.Read(hdr, got0, 40 - got0); if (r0 <= 0) break; got0 += r0; }
+            int hdrLen; int saltOfs; int ivOfs;
+            if (got0 >= 40 && hdr[0] == (byte)'N' && hdr[1] == (byte)'X' && hdr[2] == (byte)'E' && hdr[3] == (byte)'N'
+                && hdr[4] == (byte)'C' && hdr[5] == (byte)'0' && hdr[6] == (byte)'0' && hdr[7] == (byte)'1')
+            { hdrLen = 40; saltOfs = 8; ivOfs = 24; }
+            else if (got0 >= 36 && hdr[0] == (byte)'N' && hdr[1] == (byte)'X' && hdr[2] == (byte)'E' && hdr[3] == (byte)'1')
+            { hdrLen = 36; saltOfs = 4; ivOfs = 20; }
+            else throw new InvalidDataException("Invalid magic header");
             byte[] salt = new byte[16];
             byte[] iv = new byte[16];
-            Buffer.BlockCopy(hdr, 4, salt, 0, 16);
-            Buffer.BlockCopy(hdr, 20, iv, 0, 16);
+            Buffer.BlockCopy(hdr, saltOfs, salt, 0, 16);
+            Buffer.BlockCopy(hdr, ivOfs, iv, 0, 16);
 
             byte[] derived;
             using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(Encoding.UTF8.GetBytes(password), salt, 100000, HashAlgorithmName.SHA256))
@@ -85,7 +91,7 @@ public static class BotwShellDecryptor
             Buffer.BlockCopy(derived, 0, aesKey, 0, 32);
             Buffer.BlockCopy(derived, 32, hmacKey, 0, 32);
 
-            long ctLen = fsIn.Length - 36 - 32;
+            long ctLen = fsIn.Length - hdrLen - 32;
             byte[] storedMac = new byte[32];
             fsIn.Position = fsIn.Length - 32;
             if (fsIn.Read(storedMac, 0, 32) != 32) throw new EndOfStreamException();
@@ -110,7 +116,7 @@ public static class BotwShellDecryptor
                 if (diff != 0) throw new CryptographicException("口令错误或文件已损坏 (HMAC mismatch)");
             }
 
-            fsIn.Position = 36;
+            fsIn.Position = hdrLen;
             using (Aes aes = Aes.Create())
             {
                 aes.KeySize = 256; aes.BlockSize = 128;
