@@ -311,6 +311,7 @@ def main():
 
     env = os.environ.copy()
     env.update({
+        "W": str(work_dir),
         "DM_WORK": str(ipa_work),
         "GAME": GAME_ID,
         "PATCHED": str(patched_dir),
