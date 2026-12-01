@@ -271,7 +271,7 @@ private struct LauncherView: View {
                          ? (resources.hasPSO ? "资源完整 · 60帧管线已就绪" : "资源完整")
                          : "缺少外部资源包")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(resources.isComplete ? .secondary : .orange)
+                        .foregroundStyle(resources.isComplete ? Color.secondary : Color.orange)
                     Spacer()
                 }
                 if !resources.missingItems.isEmpty {
