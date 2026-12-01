@@ -335,7 +335,12 @@ def main():
         env["DM_ICON"] = icon_path
 
     log("Building Slim Shell IPA via build_ipa.sh...")
-    run_cmd(["bash", str(nx_dir / "dm" / "ios" / "tools" / "build_ipa.sh")], env=env, cwd=str(nx_dir))
+    # build_ipa.sh takes the output IPA path as its first positional argument (OUT_IPA env is ignored)
+    run_cmd(
+        ["bash", str(nx_dir / "dm" / "ios" / "tools" / "build_ipa.sh"), str(raw_ipa)],
+        env=env,
+        cwd=str(nx_dir),
+    )
 
     # 4 & 5. Localize & verify stripped symbols
     postprocess_and_verify_ipa(raw_ipa, final_ipa, work_dir, strip_mode=strip_mode)
