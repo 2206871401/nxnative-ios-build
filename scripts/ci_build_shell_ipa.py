@@ -291,7 +291,6 @@ def main():
     dummy_romfs = work_dir / "dummy_romfs"
     (dummy_romfs / "Pack").mkdir(parents=True, exist_ok=True)
     (dummy_romfs / "Pack" / "Bootup_Graphics.pack").write_bytes(b"0")
-    shutil.copy2(nacp_path, work_dir / "control.nacp")
 
     in_digest = run_cmd(
         [sys.executable, str(nx_dir / "dm" / "gfx" / "tools" / "dmsh_chain.py"), "--inputs"],
