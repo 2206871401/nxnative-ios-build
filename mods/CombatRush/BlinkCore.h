@@ -1,10 +1,11 @@
-// Native warp destination planning for hybrid TCR Flurry Rush approach.
-// World/physics commits stay in the game's API; the final ~1.75m lunge and
-// strike placement are left to vanilla PlayerCutAfterJust.
+// Native warp destination & lightning-dash step planning for TCR Flurry Rush.
+// World/physics commits stay in the game's synchronized QueueWarp API; the
+// final ~1.05m lunge and strike placement are left to vanilla PlayerCutAfterJust.
 #ifndef BOTW_BLINK_CORE_H
 #define BOTW_BLINK_CORE_H
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 typedef struct { float x,y,z; } BRVec3;
 typedef struct { float v[12]; } BRMatrix34;
 typedef struct {
@@ -17,28 +18,67 @@ static bool brFiniteVec(BRVec3 p) {return isfinite(p.x)&&isfinite(p.y)&&isfinite
 static float brVecDistance(BRVec3 a,BRVec3 b) {
     return hypotf(hypotf(a.x-b.x,a.z-b.z),a.y-b.y);
 }
+static BRMatrix34 brFacingTransform(BRVec3 pos,BRVec3 target) {
+    float dx=target.x-pos.x,dz=target.z-pos.z;
+    float horizontal=hypotf(dx,dz);
+    float nx=horizontal>0.001f?dx/horizontal:0.0f;
+    float nz=horizontal>0.001f?dz/horizontal:1.0f;
+    return (BRMatrix34){{nz,0,nx,pos.x,0,1,0,pos.y,-nx,0,nz,pos.z}};
+}
 static bool brPlanBlink(BRBlinkPlan *out,BRVec3 player,BRVec3 target,float nativeOffset) {
     if(!brFiniteVec(player)||!brFiniteVec(target)||!isfinite(nativeOffset)||nativeOffset<0)return false;
     float dx=target.x-player.x,dz=target.z-player.z;
-    // Stage Link outside the enemy's real body radius (removing the old 1.5m
-    // cap that clipped into Lynels/Moblins/Guardians), at vanilla
-    // PlayerCutAfterJust's ~1.75m approach zone so the native lunge + collision
-    // stop lands Link at the exact vanilla TCR Flurry Rush strike position.
-    // Guard extreme outlier offsets at 4.0m so distant targets still warp.
+    // Stage Link cleanly outside the enemy's true body radius (no 1.5m cap
+    // that clips into Lynels/Guardians), at +1.05m so vanilla CutAfterJust's
+    // opening lunge connects Hit #1 even on lean/medium enemies like Moblins.
+    // Guard extreme outlier offsets at 4.0m so distant targets still dash.
     float radius=fminf(nativeOffset,4.0f);
-    float horizontal=hypotf(dx,dz),gap=radius+1.75f;
+    float horizontal=hypotf(dx,dz),gap=radius+1.05f;
     if(!isfinite(horizontal)||!isfinite(gap))return false;
     float nx=horizontal>0.001f?dx/horizontal:0.0f;
     float nz=horizontal>0.001f?dz/horizontal:1.0f;
     float dy=target.y-player.y;
     BRVec3 dest={target.x-nx*gap,target.y+0.10f,target.z-nz*gap};
-    // Already within vanilla PlayerCutAfterJust's natural lunge range -> no warp.
-    bool move=horizontal>gap+0.50f || fabsf(dy)>1.0f;
+    // Already right at vanilla CutAfterJust melee range -> no dash/warp needed.
+    bool move=horizontal>gap+0.30f || fabsf(dy)>0.85f;
     if(!move)dest=player;
     if(!brFiniteVec(dest))return false;
     *out=(BRBlinkPlan){.before=player,.target=target,.destination=dest,
         .offset=nativeOffset,.gap=gap,.travel=brVecDistance(player,dest),.move=move,
         .transform={{nz,0,nx,dest.x,0,1,0,dest.y,-nx,0,nz,dest.z}}};
     return isfinite(out->travel);
+}
+static uint64_t brDashDurationNs(float travel) {
+    // Wall-clock duration (110ms..250ms) so the lightning rush feels crisp and
+    // consistent across both 30fps and 60fps: visibly fast zoom, never abrupt.
+    if(!isfinite(travel) || travel<=0.0f)return UINT64_C(110000000);
+    float ms=90.0f+travel*4.5f;
+    if(ms<110.0f)ms=110.0f;
+    if(ms>250.0f)ms=250.0f;
+    return (uint64_t)(ms*1000000.0f);
+}
+static float brDashEase(float t) {
+    if(!isfinite(t) || t<=0.0f)return 0.0f;
+    if(t>=1.0f)return 1.0f;
+    float inv=1.0f-t;
+    return 1.0f-inv*inv;
+}
+static bool brPlanDashStep(BRMatrix34 *outTransform,BRVec3 *outPos,
+                           BRVec3 start,const BRBlinkPlan *finalPlan,float t) {
+    if(!outTransform || !outPos || !finalPlan || !brFiniteVec(start)
+       || !brFiniteVec(finalPlan->destination) || !brFiniteVec(finalPlan->target)
+       || !isfinite(t))return false;
+    float u=brDashEase(t);
+    // Subtle 5cm..25cm skim clearance along the dash; settles to exact destination at u=1.
+    float lift=fminf(0.25f,fmaxf(0.0f,finalPlan->travel*0.015f))*sinf(3.14159265f*u);
+    BRVec3 pos={
+        start.x+(finalPlan->destination.x-start.x)*u,
+        start.y+(finalPlan->destination.y-start.y)*u+lift,
+        start.z+(finalPlan->destination.z-start.z)*u
+    };
+    if(!brFiniteVec(pos))return false;
+    *outPos=pos;
+    *outTransform=brFacingTransform(pos,finalPlan->target);
+    return true;
 }
 #endif
