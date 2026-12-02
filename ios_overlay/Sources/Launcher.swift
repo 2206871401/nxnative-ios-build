@@ -1,10 +1,60 @@
-// Launcher: settings + offline authorization + external resource pack importer + save import/export.
+// Launcher: settings + offline authorization + native UIKit file picker resource importer + save import/export.
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import os
 
 private func info(_ key: String) -> Any? { Bundle.main.object(forInfoDictionaryKey: key) }
+
+private func topMostViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+    let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+    guard var top = window?.rootViewController else { return nil }
+    while let next = top.presentedViewController { top = next }
+    return top
+}
+
+/// Native UIKit UIDocumentPickerViewController wrapper.
+/// Avoids SwiftUI .fileImporter bugs on real iOS devices where tapping large .zip files does nothing.
+private final class NativeDocumentPicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    private static var active: NativeDocumentPicker?
+    private let onPick: (URL) -> Void
+
+    private init(onPick: @escaping (URL) -> Void) {
+        self.onPick = onPick
+    }
+
+    static func present(contentTypes: [UTType], asCopy: Bool, onPick: @escaping (URL) -> Void) {
+        guard let top = topMostViewController() else {
+            fputs("launcher: cannot find top view controller for document picker\n", stderr)
+            return
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: asCopy)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        let helper = NativeDocumentPicker(onPick: onPick)
+        picker.delegate = helper
+        picker.presentationController?.delegate = helper
+        Self.active = helper
+        top.present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let cb = onPick
+        Self.active = nil
+        guard let url = urls.first else { return }
+        DispatchQueue.main.async { cb(url) }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        Self.active = nil
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        Self.active = nil
+    }
+}
 
 private struct CloudSavesSection: View {
     let checking: Bool
@@ -130,9 +180,6 @@ private struct LauncherView: View {
     @State private var report: SaveSyncReport?
     @State private var asking: SaveSyncReport.Step?
 
-    @State private var pickingCloudFolder = false
-    @State private var pickingResourcePack = false
-    @State private var pickingSaveImport = false
     @State private var showingBindSheet = false
     @State private var isAuthorized = ShaderCacheHelper.shared.isReady
 
@@ -170,20 +217,6 @@ private struct LauncherView: View {
             }
         }
         .preferredColorScheme(.dark)
-        // Separate hidden anchors for each .fileImporter so their UTType filters never conflict on iOS.
-        .background(
-            ZStack {
-                Color.clear.fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
-                    handleCloudFolderResult(result)
-                }
-                Color.clear.fileImporter(isPresented: $pickingResourcePack, allowedContentTypes: [.zip, .data]) { result in
-                    handleResourceImportResult(result)
-                }
-                Color.clear.fileImporter(isPresented: $pickingSaveImport, allowedContentTypes: [.zip]) { result in
-                    handleSaveImportResult(result)
-                }
-            }
-        )
         .sheet(isPresented: $showingBindSheet, onDismiss: {
             isAuthorized = ShaderCacheHelper.shared.isReady
         }) {
@@ -222,6 +255,10 @@ private struct LauncherView: View {
             isAuthorized = ShaderCacheHelper.shared.isReady
             if let v = m.values["DM_ROTATION"] { dm_rotation_set(v) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            resources.refreshStatus()
+            isAuthorized = ShaderCacheHelper.shared.isReady
+        }
         .onChange(of: m.values["DM_ROTATION"]) { _, v in if let v { dm_rotation_set(v) } }
     }
 
@@ -247,7 +284,7 @@ private struct LauncherView: View {
                         .frame(width: 8, height: 8)
                     Text(isAuthorized ? "已授权" : "未授权")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(isAuthorized ? .green : .orange)
+                        .foregroundStyle(isAuthorized ? Color.green : Color.orange)
                 }
                 Spacer(minLength: 4)
                 Button(isAuthorized ? "设备信息" : "绑定设备") {
@@ -258,7 +295,7 @@ private struct LauncherView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+            .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
             .frame(maxWidth: 240)
 
             // Resource completeness status
@@ -284,7 +321,7 @@ private struct LauncherView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
             .frame(maxWidth: 240)
 
             // Play button (Guard #1)
@@ -294,7 +331,7 @@ private struct LauncherView: View {
             VStack(spacing: 6) {
                 Button {
                     ShaderCacheHelper.shared.executeIfReady({
-                        pickingResourcePack = true
+                        presentResourcePicker()
                     }, onFail: {
                         isAuthorized = false
                         showingBindSheet = true
@@ -308,6 +345,27 @@ private struct LauncherView: View {
                 .controlSize(.regular)
                 .disabled(resources.isImporting || checking || saveBusy)
                 .frame(maxWidth: 240)
+
+                // Quick-extract button if user dropped BotW_ResourcePack.zip directly into App's Documents/
+                if !resources.isComplete && !resources.isImporting, let localZip = resources.localZipPacks.first {
+                    Button {
+                        ShaderCacheHelper.shared.executeIfReady({
+                            runResourceImport(url: localZip)
+                        }, onFail: {
+                            isAuthorized = false
+                            showingBindSheet = true
+                        })
+                    } label: {
+                        Label("直接解压 \(localZip.lastPathComponent)", systemImage: "bolt.fill")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .frame(maxWidth: 240)
+                }
 
                 if resources.isImporting {
                     VStack(spacing: 4) {
@@ -326,7 +384,7 @@ private struct LauncherView: View {
             // Import Save & Export Save buttons
             HStack(spacing: 8) {
                 Button {
-                    pickingSaveImport = true
+                    presentSaveImportPicker()
                 } label: {
                     Label("导入存档", systemImage: "square.and.arrow.down")
                         .font(.caption.weight(.medium))
@@ -371,7 +429,7 @@ private struct LauncherView: View {
                 checking: checking,
                 folder: cloudFolder,
                 note: cloudNote,
-                choose: { pickingCloudFolder = true },
+                choose: { presentCloudFolderPicker() },
                 clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
             )
             if PrewarmManifestUpdate.available || PrewarmUpload.available {
@@ -435,44 +493,27 @@ private struct LauncherView: View {
         })
     }
 
-    private func handleCloudFolderResult(_ result: Result<URL, Error>) {
-        switch result {
-        case .success(let url):
-            if dm_store_cloud_saves(url) {
-                cloudNote = "已保存，点击开始游戏后生效。"
-                refreshCloudSaves()
-            } else {
-                cloudNote = "无法记住该文件夹，请换一个目录重试。"
-            }
-        case .failure(let error):
-            let ns = error as NSError
-            if error is CancellationError || (ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) { return }
-            cloudNote = "无法打开该文件夹，请重试。"
+    private func presentResourcePicker() {
+        // asCopy: false is essential so iOS does not stall trying to copy a 17 GB archive before invoking delegate.
+        NativeDocumentPicker.present(contentTypes: [.zip, .archive, .data], asCopy: false) { url in
+            runResourceImport(url: url)
         }
     }
 
-    private func handleResourceImportResult(_ result: Result<URL, Error>) {
-        switch result {
-        case .success(let url):
-            resources.importResourcePack(from: url) { res in
-                switch res {
-                case .success(let msg):
-                    let extra = resources.isComplete ? "" : "\n\n仍缺少：\n" + resources.missingItems.joined(separator: "\n")
-                    showAlert(title: "导入完成", message: msg + extra)
-                case .failure(let err):
-                    showAlert(title: "导入失败", message: err.localizedDescription)
-                }
+    private func runResourceImport(url: URL) {
+        resources.importResourcePack(from: url) { res in
+            switch res {
+            case .success(let msg):
+                let extra = resources.isComplete ? "" : "\n\n仍缺少：\n" + resources.missingItems.joined(separator: "\n")
+                showAlert(title: "导入完成", message: msg + extra)
+            case .failure(let err):
+                showAlert(title: "导入失败", message: err.localizedDescription)
             }
-        case .failure(let error):
-            let ns = error as NSError
-            if error is CancellationError || (ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) { return }
-            showAlert(title: "选择文件失败", message: error.localizedDescription)
         }
     }
 
-    private func handleSaveImportResult(_ result: Result<URL, Error>) {
-        switch result {
-        case .success(let url):
+    private func presentSaveImportPicker() {
+        NativeDocumentPicker.present(contentTypes: [.zip, .archive, .data], asCopy: true) { url in
             saveBusy = true
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -488,10 +529,17 @@ private struct LauncherView: View {
                     }
                 }
             }
-        case .failure(let error):
-            let ns = error as NSError
-            if error is CancellationError || (ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) { return }
-            showAlert(title: "选择存档失败", message: error.localizedDescription)
+        }
+    }
+
+    private func presentCloudFolderPicker() {
+        NativeDocumentPicker.present(contentTypes: [.folder], asCopy: false) { url in
+            if dm_store_cloud_saves(url) {
+                cloudNote = "已保存，点击开始游戏后生效。"
+                refreshCloudSaves()
+            } else {
+                cloudNote = "无法记住该文件夹，请换一个目录重试。"
+            }
         }
     }
 
@@ -514,13 +562,10 @@ private struct LauncherView: View {
     }
 
     private func presentShareSheet(for fileURL: URL) {
-        guard let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
-              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+        guard let top = topMostViewController() else {
             showAlert(title: "导出失败", message: "无法弹出系统分享菜单。")
             return
         }
-        var top = root
-        while let next = top.presentedViewController { top = next }
         let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         if let pop = activity.popoverPresentationController {
             pop.sourceView = top.view
@@ -614,6 +659,7 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     }
     let h = DmHostingController(rootView: view)
     h.modalPresentationStyle = .fullScreen
+    h.overrideUserInterfaceStyle = .dark
     host = h
     parent.present(h, animated: false)
     return true

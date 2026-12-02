@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import UIKit
 
 /// Checks sandbox external resource completeness (Documents/GameData & Documents/Shaders)
 /// and performs background streaming Zip64 extraction with live progress reporting.
@@ -8,6 +9,7 @@ final class ResourcePackManager: ObservableObject {
     @Published var hasShaders: Bool = false
     @Published var hasPSO: Bool = false
     @Published var missingItems: [String] = []
+    @Published var localZipPacks: [URL] = []
     @Published var isImporting: Bool = false
     @Published var progress: Double = 0
     @Published var statusText: String = ""
@@ -92,6 +94,14 @@ final class ResourcePackManager: ObservableObject {
             }
         }
 
+        // 4. Detect any .zip packs dropped directly into Documents/ via Files app or Finder
+        var detectedZips: [URL] = []
+        if let items = try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            detectedZips = items
+                .filter { $0.pathExtension.lowercased() == "zip" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+
         var missing: [String] = []
         if !foundRom { missing.append("游戏本体数据 (Documents/GameData)") }
         if !foundShaders { missing.append("着色器库 (Documents/Shaders/msl/\(mslImgName))") }
@@ -101,6 +111,7 @@ final class ResourcePackManager: ObservableObject {
             self.hasShaders = foundShaders
             self.hasPSO = foundPSO
             self.missingItems = missing
+            self.localZipPacks = detectedZips
         }
         if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
@@ -111,91 +122,115 @@ final class ResourcePackManager: ObservableObject {
             self.isImporting = true
             self.progress = 0
             self.statusText = "正在读取资源包目录…"
+            UIApplication.shared.isIdleTimerDisabled = true
         }
 
         DispatchQueue.global(qos: .userInitiated).async {
             let accessed = pickedURL.startAccessingSecurityScopedResource()
             defer {
                 if accessed { pickedURL.stopAccessingSecurityScopedResource() }
+                DispatchQueue.main.async {
+                    UIApplication.shared.isIdleTimerDisabled = false
+                }
             }
 
-            do {
-                let fm = FileManager.default
-                let docs = Self.documentsDir
-                let gd = Self.gameDataDir
-                let sh = Self.shadersDir
-                try fm.createDirectory(at: gd, withIntermediateDirectories: true)
-                try fm.createDirectory(at: sh, withIntermediateDirectories: true)
-                Self.excludeFromBackup(gd)
-                Self.excludeFromBackup(sh)
+            fputs("resource import: start \(pickedURL.path)\n", stderr)
+            var coordError: NSError?
+            var innerError: Error?
+            var successMsg: String?
 
-                // Support selecting a bare romfs.img directly as well as .zip resource packs
-                if pickedURL.pathExtension.lowercased() == "img" {
-                    let dst = gd.appendingPathComponent("romfs.img")
-                    if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
-                    DispatchQueue.main.async { self.statusText = "正在复制 romfs.img…" }
-                    try fm.copyItem(at: pickedURL, to: dst)
-                    Self.excludeFromBackup(dst)
-                    self.finishImport(message: "已导入 romfs.img。", completion: completion)
-                    return
+            let coordinator = NSFileCoordinator()
+            coordinator.coordinate(readingItemAt: pickedURL, options: [.withoutChanges], error: &coordError) { readURL in
+                do {
+                    successMsg = try self.extractPack(at: readURL)
+                } catch {
+                    innerError = error
                 }
+            }
 
-                let entries = try StreamZipArchive.listEntries(at: pickedURL)
-                let topPrefix = Self.detectSingleWrapperPrefix(entries)
-
-                try StreamZipArchive.extract(from: pickedURL, destinationForEntry: { entry in
-                    guard var rel = StreamZipArchive.sanitizeRelativePath(entry.name), !rel.isEmpty else {
-                        return nil
-                    }
-                    if rel.hasPrefix("__MACOSX/") || rel.hasSuffix("/.DS_Store") || rel == ".DS_Store" {
-                        return nil
-                    }
-                    if let prefix = topPrefix, rel.hasPrefix(prefix) {
-                        rel = String(rel.dropFirst(prefix.count))
-                    }
-                    guard !rel.isEmpty else { return nil }
-
-                    // Route entries cleanly into Documents/GameData and Documents/Shaders
-                    if rel == "GameData" || rel.hasPrefix("GameData/") ||
-                        rel == "Shaders" || rel.hasPrefix("Shaders/") {
-                        return docs.appendingPathComponent(rel)
-                    }
-                    if rel == "romfs" || rel.hasPrefix("romfs/") ||
-                        rel.caseInsensitiveCompare("romfs.img") == .orderedSame ||
-                        rel == "aoc" || rel.hasPrefix("aoc/") {
-                        return gd.appendingPathComponent(rel)
-                    }
-                    if rel == "msl" || rel.hasPrefix("msl/") ||
-                        rel == "pso" || rel.hasPrefix("pso/") {
-                        return sh.appendingPathComponent(rel)
-                    }
-                    if rel.hasPrefix("b-") && rel.hasSuffix(".img") {
-                        return sh.appendingPathComponent("msl", isDirectory: true).appendingPathComponent(rel)
-                    }
-                    return gd.appendingPathComponent(rel)
-                }, progress: { done, total, current in
-                    let pct = total > 0 ? min(1.0, Double(done) / Double(total)) : 0
-                    let shortName = (current as NSString).lastPathComponent
-                    DispatchQueue.main.async {
-                        self.progress = pct
-                        if !shortName.isEmpty {
-                            self.statusText = String(format: "正在解压 %.0f%% · %@", pct * 100, shortName)
-                        }
-                    }
-                })
-
-                Self.excludeFromBackup(gd)
-                Self.excludeFromBackup(sh)
-                self.finishImport(message: "资源包导入完成！", completion: completion)
-            } catch {
+            if let err = innerError ?? coordError {
+                fputs("resource import: failed: \(err.localizedDescription)\n", stderr)
                 DispatchQueue.main.async {
                     self.isImporting = false
                     self.statusText = ""
                     self.refreshStatus()
-                    completion(.failure(error))
+                    completion(.failure(err))
                 }
+            } else {
+                let msg = successMsg ?? "资源包导入完成！"
+                fputs("resource import: ok\n", stderr)
+                self.finishImport(message: msg, completion: completion)
             }
         }
+    }
+
+    private func extractPack(at url: URL) throws -> String {
+        let fm = FileManager.default
+        let docs = Self.documentsDir
+        let gd = Self.gameDataDir
+        let sh = Self.shadersDir
+        try fm.createDirectory(at: gd, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sh, withIntermediateDirectories: true)
+        Self.excludeFromBackup(gd)
+        Self.excludeFromBackup(sh)
+
+        // Support selecting a bare romfs.img directly as well as .zip resource packs
+        if url.pathExtension.lowercased() == "img" {
+            let dst = gd.appendingPathComponent("romfs.img")
+            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+            DispatchQueue.main.async { self.statusText = "正在复制 romfs.img…" }
+            try fm.copyItem(at: url, to: dst)
+            Self.excludeFromBackup(dst)
+            return "已导入 romfs.img。"
+        }
+
+        let entries = try StreamZipArchive.listEntries(at: url)
+        let topPrefix = Self.detectSingleWrapperPrefix(entries)
+
+        try StreamZipArchive.extract(from: url, destinationForEntry: { entry in
+            guard var rel = StreamZipArchive.sanitizeRelativePath(entry.name), !rel.isEmpty else {
+                return nil
+            }
+            if rel.hasPrefix("__MACOSX/") || rel.hasSuffix("/.DS_Store") || rel == ".DS_Store" {
+                return nil
+            }
+            if let prefix = topPrefix, rel.hasPrefix(prefix) {
+                rel = String(rel.dropFirst(prefix.count))
+            }
+            guard !rel.isEmpty else { return nil }
+
+            // Route entries cleanly into Documents/GameData and Documents/Shaders
+            if rel == "GameData" || rel.hasPrefix("GameData/") ||
+                rel == "Shaders" || rel.hasPrefix("Shaders/") {
+                return docs.appendingPathComponent(rel)
+            }
+            if rel == "romfs" || rel.hasPrefix("romfs/") ||
+                rel.caseInsensitiveCompare("romfs.img") == .orderedSame ||
+                rel == "aoc" || rel.hasPrefix("aoc/") {
+                return gd.appendingPathComponent(rel)
+            }
+            if rel == "msl" || rel.hasPrefix("msl/") ||
+                rel == "pso" || rel.hasPrefix("pso/") {
+                return sh.appendingPathComponent(rel)
+            }
+            if rel.hasPrefix("b-") && rel.hasSuffix(".img") {
+                return sh.appendingPathComponent("msl", isDirectory: true).appendingPathComponent(rel)
+            }
+            return gd.appendingPathComponent(rel)
+        }, progress: { done, total, current in
+            let pct = total > 0 ? min(1.0, Double(done) / Double(total)) : 0
+            let shortName = (current as NSString).lastPathComponent
+            DispatchQueue.main.async {
+                self.progress = pct
+                if !shortName.isEmpty {
+                    self.statusText = String(format: "正在解压 %.1f%% · %@", pct * 100, shortName)
+                }
+            }
+        })
+
+        Self.excludeFromBackup(gd)
+        Self.excludeFromBackup(sh)
+        return "资源包导入完成！"
     }
 
     private func finishImport(message: String, completion: @escaping (Result<String, Error>) -> Void) {
