@@ -168,7 +168,7 @@ def compile_dylib(src: Path, out: Path, install_name: str, cur_ver: str = "1.1.0
 
 def run_unit_tests():
     tests = [
-        (MODS_DIR / "CombatRush", ["test_core.c", "test_blink_plan.c", "test_early_exit.c", "test_air_tcr.c"]),
+        (MODS_DIR / "CombatRush", ["test_core.c", "test_blink_plan.c", "test_early_exit.c"]),
         (MODS_DIR / "ForwardSlide", ["test_core.c"]),
         (MODS_DIR / "FlyingRaijin", ["test_flying_core.c", "test_hook_chain.c", "test_selection_memory.c"]),
     ]

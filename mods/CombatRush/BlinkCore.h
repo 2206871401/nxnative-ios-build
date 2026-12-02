@@ -1,6 +1,6 @@
-// Native warp destination & lightning-dash step planning for TCR Flurry Rush.
+// Native warp destination & sprint-blink dash planning for TCR Flurry Rush.
 // World/physics commits stay in the game's synchronized QueueWarp API; the
-// final ~1.05m lunge and strike placement are left to vanilla PlayerCutAfterJust.
+// final ~0.95m lunge and strike placement are left to vanilla PlayerCutAfterJust.
 #ifndef BOTW_BLINK_CORE_H
 #define BOTW_BLINK_CORE_H
 #include <math.h>
@@ -29,18 +29,20 @@ static bool brPlanBlink(BRBlinkPlan *out,BRVec3 player,BRVec3 target,float nativ
     if(!brFiniteVec(player)||!brFiniteVec(target)||!isfinite(nativeOffset)||nativeOffset<0)return false;
     float dx=target.x-player.x,dz=target.z-player.z;
     // Stage Link cleanly outside the enemy's true body radius (no 1.5m cap
-    // that clips into Lynels/Guardians), at +1.05m so vanilla CutAfterJust's
-    // opening lunge connects Hit #1 even on lean/medium enemies like Moblins.
+    // that clips into Lynels/Guardians), at +0.95m (~0.60m clear air outside
+    // Link's 0.35m capsule) so vanilla CutAfterJust's ~1.4m opening lunge
+    // always reaches the enemy's collision boundary and Hit #1/#2 connect
+    // cleanly even on lean medium enemies like Moblins.
     // Guard extreme outlier offsets at 4.0m so distant targets still dash.
     float radius=fminf(nativeOffset,4.0f);
-    float horizontal=hypotf(dx,dz),gap=radius+1.05f;
+    float horizontal=hypotf(dx,dz),gap=radius+0.95f;
     if(!isfinite(horizontal)||!isfinite(gap))return false;
     float nx=horizontal>0.001f?dx/horizontal:0.0f;
     float nz=horizontal>0.001f?dz/horizontal:1.0f;
     float dy=target.y-player.y;
     BRVec3 dest={target.x-nx*gap,target.y+0.10f,target.z-nz*gap};
     // Already right at vanilla CutAfterJust melee range -> no dash/warp needed.
-    bool move=horizontal>gap+0.30f || fabsf(dy)>0.85f;
+    bool move=horizontal>gap+0.25f || fabsf(dy)>0.85f;
     if(!move)dest=player;
     if(!brFiniteVec(dest))return false;
     *out=(BRBlinkPlan){.before=player,.target=target,.destination=dest,
@@ -49,12 +51,13 @@ static bool brPlanBlink(BRBlinkPlan *out,BRVec3 player,BRVec3 target,float nativ
     return isfinite(out->travel);
 }
 static uint64_t brDashDurationNs(float travel) {
-    // Wall-clock duration (110ms..250ms) so the lightning rush feels crisp and
-    // consistent across both 30fps and 60fps: visibly fast zoom, never abrupt.
-    if(!isfinite(travel) || travel<=0.0f)return UINT64_C(110000000);
-    float ms=90.0f+travel*4.5f;
-    if(ms<110.0f)ms=110.0f;
-    if(ms>250.0f)ms=250.0f;
+    // Wall-clock duration (95ms..190ms, strictly under CutAfterJust's ~200ms
+    // pre-slash windup) so Link visually sprints in the TCR lunge posture and
+    // arrives right before the opening strike across both 30fps and 60fps.
+    if(!isfinite(travel) || travel<=0.0f)return UINT64_C(95000000);
+    float ms=80.0f+travel*3.8f;
+    if(ms<95.0f)ms=95.0f;
+    if(ms>190.0f)ms=190.0f;
     return (uint64_t)(ms*1000000.0f);
 }
 static float brDashEase(float t) {

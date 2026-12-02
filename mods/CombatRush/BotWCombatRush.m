@@ -1,11 +1,13 @@
 // Experimental, build-specific engine patch for the user-supplied DmIOS.
 // Changes only writable function pointers and native player state in memory.
-// Lightning TCR Flurry Rush (v0.11):
-//  1) Smooth multi-frame high-speed QueueWarp dash (110..250ms ease-out with
-//     live target homing) instead of an abrupt 1-frame teleport,
-//  2) Tighter un-clamped radius+1.05m staging + vanilla PlayerCutAfterJust
-//     finish so Hit #1 connects cleanly on Moblins without clipping Lynels,
-//  3) Midair ZR+Y -> landing auto-TCR trigger alongside ground ZL+Y+B -> Y.
+// Switch-TCR Sprint-Blink Flurry Rush (v0.12):
+//  1) High-speed multi-frame ease-out QueueWarp dash (95..190ms with live
+//     target homing and slow-mo trails) replacing the abrupt 1-frame teleport,
+//  2) Tighter un-clamped radius+0.95m staging (move > gap+0.25m) + vanilla
+//     PlayerCutAfterJust finish so opening 1-2 slashes connect cleanly on
+//     Moblins without clipping into Lynels/Guardians.
+//  3) Existing trigger only: ZL+Y+B -> release Y/B -> Y (fresh B cancels or
+//     exits owned rush slow/effect). No midair trigger.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <mach-o/dyld.h>
@@ -21,7 +23,6 @@
 #include "EarlyExit.h"
 #include "BuildProfile.h"
 #include "BlinkCore.h"
-#include "AirTcrCore.h"
 
 #define BR_NORMAL_VTABLE 0x1cd60a0u
 #define BR_RUSH_VTABLE 0x1cca9d0u
@@ -51,7 +52,7 @@ typedef void (*BRStateFn)(BRPad *,const uint32_t *);
 static BRHistoryFn brHistory[3];static BRStateFn brSingle[3];
 static _Atomic(uint64_t) brButtons,brFresh,brPadCalls,brFrames;
 static _Atomic(uint64_t) brPlayerPosts,brOwnedStarts,brOwnedStops,brRushAttempts;
-static _Atomic(uint64_t) brManualSlowExits,brAirTcrTriggers;
+static _Atomic(uint64_t) brManualSlowExits;
 static _Atomic(uintptr_t) brEffectSnapshot,brChildSnapshot;
 static _Atomic(unsigned) brEffectIdSnapshot,brPlayerFlagsSnapshot;
 static _Atomic(bool) brEffectValidSnapshot;
@@ -113,7 +114,6 @@ static struct { void *actor;bool active,previousFlag;uint32_t previousGuide; } b
 static void (*brNativeChange)(void *,const char *,void *);
 static void (*brNativeAiChange)(void *,const char *,void *);
 static BRCore brCore;
-static BRAirTcr brAirTcr;
 static struct {
     void *actor,*action;BRMark mark;BRBlinkPlan blink;
     BRVec3 dashStart;
@@ -458,33 +458,6 @@ static BRVec3 brPlayerPosition(void *actor) {
 static void brStoreVec(_Atomic(float) out[3],BRVec3 p) {
     atomic_store(&out[0],p.x);atomic_store(&out[1],p.y);atomic_store(&out[2],p.z);
 }
-static unsigned brNormalSurface(void *normal) {
-    void *child=brCurrentChild(normal);
-    if(!child || !brMapped((uintptr_t)child,8,VM_PROT_READ))return BR_SURFACE_OTHER;
-    uintptr_t vt=brPtr(child,0);
-    if(vt<brBase)return BR_SURFACE_OTHER;
-    uintptr_t rva=vt-brBase;
-    switch(rva) {
-        case 0x1cccc30u: // PlayerFall
-        case 0x1cd3c28u: // PlayerTwiceJump
-        case 0x1cd0230u: // PlayerParashawlGlide
-        case 0x1cce9c8u: // PlayerJump
-        case 0x1cd1580u: // PlayerSideStep
-        case 0x1cc9b88u: // PlayerBackJump
-            return BR_SURFACE_AIR;
-        case 0x1cd4088u: // PlayerWait
-        case 0x1ccfff8u: // PlayerMove
-        case 0x1ccf4d0u: // PlayerLand
-        case 0x1cd1e40u: // PlayerSlideLand
-        case 0x1cc9a70u: // PlayerAtnWait
-        case 0x1cc9958u: // PlayerAtnMove
-        case 0x1cd1698u: // PlayerSideStepLand
-        case 0x1cc9ca0u: // PlayerBackJumpLand
-            return BR_SURFACE_GROUND;
-        default:
-            return BR_SURFACE_OTHER;
-    }
-}
 static bool brQueryLivePlan(void *actor,const BRMark *expected,BRVec3 referenceStart,BRBlinkPlan *plan) {
     if(!brSavedValid(actor) || !brMarkEquals(&brSavedLink,expected))return false;
     uint64_t handle[3]={0,0,0};
@@ -528,9 +501,9 @@ static bool brAtBlinkPoint(void *actor,const BRBlinkPlan *plan) {
     float horiz=hypotf(actual.x-plan->destination.x,actual.z-plan->destination.z);
     float vert=fabsf(actual.y-plan->destination.y);
     float dist=brVecDistance(actual,plan->destination);
-    // Reject warp no-ops (when travel>=0.50m, dist < travel*0.5 rejects
-    // actual==before) while allowing normal Havok slope ground-snap.
-    float maxDist=plan->travel>=0.50f?plan->travel*0.5f:0.75f;
+    // Reject warp no-ops for medium/long dashes while allowing normal Havok
+    // slope ground-snap on short close-range dashes (e.g. 0.3..1.4m).
+    float maxDist=plan->travel>=1.50f?plan->travel*0.5f:1.35f;
     bool ok=horiz<0.75f && vert<1.25f && dist<maxDist;
     if(ok) {
         BRVec3 root={brFloat(actor,0x3a4),brFloat(actor,0x3b4),brFloat(actor,0x3c4)};
@@ -591,7 +564,6 @@ static void brEndRushSlow(void *action) {
 }
 static void brRushEnter(void *action) {
     bool owned=brDash.active && brDash.action==action && brDash.actor==brActor(action);
-    if(!owned)brAirTcrDisarm(&brAirTcr);
     // Verify committed QueueWarp staging position and ensure player+0x1280 points
     // to the pinned mark BEFORE vanilla PlayerCutAfterJust::enter_ runs.
     if(owned)(void)brApplyBlink(action);
@@ -601,8 +573,8 @@ static void brRushEnter(void *action) {
     // Old child leave and animation entry can clear or replace state after the
     // parent request. Bind the pinned mark at the actual native rush boundary.
     // Do NOT force CutJustRush here: let vanilla PlayerCutAfterJust run its own
-    // final ~1.05m approach lunge, collision stop, and opening strike so Hit #1
-    // connects cleanly on Moblins and matches vanilla TCR Flurry Rush positioning.
+    // final ~0.95m approach lunge, collision stop, and opening strike so Hit #1
+    // and Hit #2 connect cleanly on Moblins and match vanilla TCR positioning.
     bool restored=brRestoreDashTarget(action),applied=false;
     float distance=0,stored=0;
     if(restored) {
@@ -616,7 +588,7 @@ static void brRushEnter(void *action) {
     atomic_store(&brRushDistanceSnapshot,distance);atomic_store(&brASDistanceSnapshot,stored);
     atomic_store(&brRangeAppliedSnapshot,applied);
     brEventPush(applied?BR_RANGE_SET:BR_RANGE_UNAVAILABLE);
-    // A B edge during the lightning dash is honored at actual rush entry too.
+    // A B edge during the sprint-blink dash is honored at actual rush entry too.
     brEndRushSlow(action);
 }
 static void brRushCalc(void *action) {
@@ -688,12 +660,17 @@ static unsigned brRush(void *normal,const BRMark *expected) {
     brDash.pendingFrames=0;brDash.observeFrames=0;brDash.dashSteps=0;
     atomic_store(&brRangeAppliedSnapshot,false);
     if(plan.move) {
-        // Keep owned slow-mo alive during the 110..250ms high-speed dash so
-        // world time stays slowed with trails; cleared right before CutAfterJust.
+        // Keep owned slow-mo alive during the 95..190ms high-speed sprint-blink
+        // dash so world time stays slowed with trails; if readiness slow had
+        // already expired (>5s stored-ready), start a clean owned slow for the
+        // dash itself. Always cleared right before PlayerCutAfterJust enters.
         brDash.ownsSlow=brCore.ownsSlow;brCore.ownsSlow=false;
         BRMatrix34 stepTransform;BRVec3 stepPos;
         if(!brPlanDashStep(&stepTransform,&stepPos,brDash.dashStart,&brDash.blink,0.08f)) {
             stepTransform=brDash.blink.transform;brDash.finalQueued=true;
+        }
+        if(!brDash.ownsSlow && !brDash.finalQueued && !brSlowAlive(normal) && !brNativeSlowTest()) {
+            brDash.ownsSlow=brBeginSlow(normal);
         }
         brDash.dashSteps=1;
         atomic_store(&brDashStepsSnapshot,1);
@@ -727,7 +704,9 @@ static void brAdvanceQueued(void *normal,bool input,uint64_t now) {
         }
         uint64_t elapsed=now>=brDash.dashStartNs?now-brDash.dashStartNs:0;
         float t=brDash.dashDurationNs?(float)elapsed/(float)brDash.dashDurationNs:1.0f;
-        if(t>=1.0f || brDash.dashSteps>=24) {
+        // At t>=0.90 quadratic ease-out is already >=99%; snap cleanly to 1.0
+        // to avoid wasting an extra micro-step frame before CutAfterJust.
+        if(t>=0.90f || brDash.dashSteps>=24) {
             t=1.0f;brDash.finalQueued=true;brDash.pendingFrames=0;
         }
         BRMatrix34 stepTransform;BRVec3 stepPos;
@@ -768,40 +747,20 @@ static void brCalc(void *normal) {
     if(brDash.active && brDash.entered && brDash.actor==actor)brEndRushSlow(brDash.action);
     bool handled=false;
     if(brDash.active && brDash.pending && brDash.actor==actor) {
-        brCore.previous=buttons;brAirTcr.previous=buttons;brAirTcrDisarm(&brAirTcr);
-        brAdvanceQueued(normal,input,now);handled=true;
+        brCore.previous=buttons;brAdvanceQueued(normal,input,now);handled=true;
     } else if(brDash.active && brDash.entered && brDash.actor==actor) {
         // During this owned attack, a B exit must not turn held ZL+Y into a
         // new activation chord and immediately restart the timer we just ended.
-        brCore.previous=buttons;brAirTcr.previous=buttons;brAirTcrDisarm(&brAirTcr);
-        handled=false;
+        brCore.previous=buttons;handled=false;
     } else {
-        BRMark airMark={0};bool hasTarget=brTarget(normal,&airMark);
-        unsigned airRes=brAirTcrStep(&brAirTcr,actor,buttons,now,input,
-            brNormalSurface(normal),hasTarget,airMark.unit,airMark.id,brCanRush(normal));
-        if(airRes==BR_AIR_TCR_ARM) {
-            brEventPush(BR_AIR_TCR_ARMED);
-        } else if(airRes==BR_AIR_TCR_FIRE) {
-            if(brCore.armed) {
-                if(brCore.ownsSlow){brClearSlow(normal);brCore.ownsSlow=false;}
-                brCore.armed=false;brStopReady(normal,false);
-            }
-            unsigned res=brRush(normal,&airMark);
-            if(res==BR_REQUEST_EXECUTED || res==BR_REQUEST_PENDING) {
-                atomic_fetch_add(&brAirTcrTriggers,1);
-                brEventPush(BR_AIR_TCR_LAND_RUSH);
-                brEventPush(res==BR_REQUEST_PENDING?BR_REQUEST_QUEUED:BR_RUSH);
-                brCore.previous=buttons;handled=true;
-            } else brEventPush(BR_RUSH_FAILED);
-        }
-        if(!handled)handled=brStep(&brCore,&brOps,normal,actor,buttons,now,input);
+        handled=brStep(&brCore,&brOps,normal,actor,buttons,now,input);
     }
     if (!handled)brOriginalCalc(normal);
     brSnapshot(normal,true);
 }
 static void brLeave(void *normal) {
     (void)atomic_load_explicit(&brPhase,memory_order_acquire);
-    brLeaving=true;brStopReady(normal,false);brAirTcrDisarm(&brAirTcr);
+    brLeaving=true;brStopReady(normal,false);
     if(brDash.active && brDash.pending && brDash.actor==brActor(normal)) {
         brAbortPendingDash(normal,6u);
     }
@@ -1096,8 +1055,6 @@ static const char *brEventName(unsigned code) {
         case BR_STRIKE_REQUESTED:return "NATIVE_STRIKE_REQUESTED: arrived, original first CutJustRush slash requested without another Y edge";
         case BR_STRIKE_UNAVAILABLE:return "NATIVE_STRIKE_UNAVAILABLE: original AS first-strike parameter unavailable";
         case BR_MANUAL_SLOW_EXIT:return "B_EXIT_SLOW: fresh B edge ended owned rush slow time/effect through native cleanup; saved mark retained when valid";
-        case BR_AIR_TCR_ARMED:return "AIR_TCR_ARMED: midair ZR+Y observed with stored mark; will lightning-rush automatically on landing";
-        case BR_AIR_TCR_LAND_RUSH:return "AIR_TCR_LAND_RUSH: landed with armed midair TCR; starting high-speed lightning dash to marked enemy";
         default:return "unknown event";
     }
 }
@@ -1173,10 +1130,9 @@ static void brReport(void) {
         (void *)atomic_load(&brCacheUnitSnapshot),atomic_load(&brCacheIdSnapshot),
         (unsigned)atomic_load(&brCacheValidSnapshot),atomic_load(&brGuideSnapshot),atomic_load(&brReadyFlagSnapshot),
         (unsigned)atomic_load(&brGuideAccepted));
-        brLog(@"lifecycle: player_posts=%llu owned_starts=%llu owned_stops=%llu rush_attempts=%llu air_tcr_triggers=%llu player_flags=0x%x child_vtable_rva=0x%llx slow_effect=%p effect_id=0x%x effect_handle_valid=%u",
+        brLog(@"lifecycle: player_posts=%llu owned_starts=%llu owned_stops=%llu rush_attempts=%llu player_flags=0x%x child_vtable_rva=0x%llx slow_effect=%p effect_id=0x%x effect_handle_valid=%u",
             (unsigned long long)atomic_load(&brPlayerPosts),(unsigned long long)atomic_load(&brOwnedStarts),
             (unsigned long long)atomic_load(&brOwnedStops),(unsigned long long)atomic_load(&brRushAttempts),
-            (unsigned long long)atomic_load(&brAirTcrTriggers),
             atomic_load(&brPlayerFlagsSnapshot),(unsigned long long)atomic_load(&brChildSnapshot),
             (void *)atomic_load(&brEffectSnapshot),atomic_load(&brEffectIdSnapshot),
             (unsigned)atomic_load(&brEffectValidSnapshot));
@@ -1204,8 +1160,8 @@ __attribute__((constructor)) static void brLoad(void) {
         dispatch_async(brQueue,^{@autoreleasepool {
             NSString *documents=NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject;
             if(documents){NSString *path=[documents stringByAppendingPathComponent:@"BotWCombatRush.log"];brFile=fopen(path.fileSystemRepresentation,"w");}
-            brLog(@"loaded EXPERIMENTAL v0.11 (lightning TCR dash + midair ZR+Y landing rush + Moblin 1.05m staging); triggers=ZL+Y+B->Y or midair ZR+Y->land; fresh B exits owned rush slow/effect; target=BOTW 1.9.0 guest cd57b23fa4bbad65803d9788c01821ee");
-            brLog(@"%@",brBoot);brLog(@"Triggers: (1) Ground/anytime: hold ZL, press Y+B, release Y/B, press Y. (2) Air TCR: with a stored mark, press ZR+Y in midair (B in air puts away bow without canceling); on landing Link automatically lightning-dashes (110..250ms ease-out with live homing) to nativeOffset+1.05m outside the enemy and enters vanilla PlayerCutAfterJust Flurry Rush.");
+            brLog(@"loaded EXPERIMENTAL v0.12 (Switch-TCR sprint-blink dash + Moblin 0.95m staging); trigger=ZL+Y+B -> release Y/B -> Y; fresh B exits owned rush slow/effect; vanilla PlayerCutAfterJust finish; target=BOTW 1.9.0 guest cd57b23fa4bbad65803d9788c01821ee");
+            brLog(@"%@",brBoot);brLog(@"Hold ZL; press Y+B for the original Y guide, release Y/B, then press Y once to sprint-blink dash (95..190ms ease-out with live homing and slow-mo trails) to nativeOffset+0.95m outside the enemy and finish through vanilla PlayerCutAfterJust Flurry Rush. Fresh B cancels readiness or exits owned rush slow/effect.");
             brLogTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,brQueue);
             dispatch_source_set_timer(brLogTimer,dispatch_time(DISPATCH_TIME_NOW,0),NSEC_PER_SEC,NSEC_PER_MSEC*50);
             dispatch_source_set_event_handler(brLogTimer,^{@autoreleasepool {brReport();}});dispatch_resume(brLogTimer);
