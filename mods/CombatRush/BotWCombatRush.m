@@ -1,7 +1,7 @@
 // Experimental, build-specific engine patch for the user-supplied DmIOS.
 // Changes only writable function pointers and native player state in memory.
-// Uses the game's synchronized player warp API; no raw position writes,
-// executable-page writes, input synthesis, or save edits.
+// Uses vanilla PlayerCutAfterJust approach & positioning (native TCR Flurry Rush);
+// no QueueWarp, no forced CutJustRush skip, no executable-page writes, input synthesis, or save edits.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <mach-o/dyld.h>
@@ -16,7 +16,6 @@
 #include "CombatCore.h"
 #include "EarlyExit.h"
 #include "BuildProfile.h"
-#include "BlinkCore.h"
 
 #define BR_NORMAL_VTABLE 0x1cd60a0u
 #define BR_RUSH_VTABLE 0x1cca9d0u
@@ -52,9 +51,6 @@ static _Atomic(unsigned) brEffectIdSnapshot,brPlayerFlagsSnapshot;
 static _Atomic(bool) brEffectValidSnapshot;
 static _Atomic(float) brRushDistanceSnapshot,brASDistanceSnapshot;
 static _Atomic(bool) brRangeAppliedSnapshot;
-static _Atomic(float) brBlinkBefore[3],brBlinkTarget[3],brBlinkDestination[3],brBlinkActual[3];
-static _Atomic(unsigned) brBlinkReason;
-static _Atomic(bool) brBlinkApplied;
 static _Atomic(uintptr_t) brActorSnapshot;
 static _Atomic(float) brTimerSnapshot;
 static _Atomic(uintptr_t) brLinkUnitSnapshot;
@@ -85,13 +81,6 @@ static void (*brOriginalPlayerPost)(void *);
 static void (*brOriginalRushEnter)(void *),(*brOriginalRushCalc)(void *),(*brOriginalRushLeave)(void *);
 static float (*brNativeRushDistance)(void *);
 static bool (*brNativeASFloat)(float,void *,unsigned,unsigned);
-static bool (*brNativeASInt)(void *,unsigned,int,unsigned);
-static void (*brNativePlayAS)(float,void *,const char *,unsigned);
-static bool (*brNativeBindActor)(const void *,void *);
-static const BRMatrix34 *(*brNativeHandleMatrix)(void *);
-static float (*brNativeHandleOffset)(void *);
-static void (*brNativeReleaseActor)(void *);
-static void (*brNativeQueueWarp)(void *,const BRMatrix34 *);
 static void (*brNativeClear)(void *);
 static bool (*brNativeLinkValid)(const void *);
 static bool (*brNativeSlowTest)(void);
@@ -110,8 +99,8 @@ static void (*brNativeChange)(void *,const char *,void *);
 static void (*brNativeAiChange)(void *,const char *,void *);
 static BRCore brCore;
 static struct {
-    void *actor,*action;BRMark mark;BRBlinkPlan blink;
-    bool active,entered,blinkApplied,pending;unsigned observeFrames,pendingFrames;
+    void *actor,*action;BRMark mark;
+    bool active,entered;
 } brDash;
 static BREarlyExit brEarlyExit;
 static dispatch_queue_t brQueue;
@@ -124,9 +113,6 @@ typedef struct {
     _Atomic(uintptr_t) linkUnit,sourceUnit,cacheUnit;
     _Atomic(bool) linkValid,engineSlow,sourceValid,cacheValid,guideAccepted,rangeApplied;
     _Atomic(float) slowTimer,distance,asDistance;
-    _Atomic(float) blinkBefore[3],blinkTarget[3],blinkDestination[3],blinkActual[3];
-    _Atomic(unsigned) blinkReason;
-    _Atomic(bool) blinkApplied;
 } BREvent;
 static BREvent brEvent[BR_EVENT_MAX];
 static void *brLinkActor;
@@ -171,14 +157,6 @@ static void brEventPush(unsigned code) {
     atomic_store(&brEvent[n].distance,atomic_load(&brRushDistanceSnapshot));
     atomic_store(&brEvent[n].asDistance,atomic_load(&brASDistanceSnapshot));
     atomic_store(&brEvent[n].rangeApplied,atomic_load(&brRangeAppliedSnapshot));
-    for(unsigned j=0;j<3;j++) {
-        atomic_store(&brEvent[n].blinkBefore[j],atomic_load(&brBlinkBefore[j]));
-        atomic_store(&brEvent[n].blinkTarget[j],atomic_load(&brBlinkTarget[j]));
-        atomic_store(&brEvent[n].blinkDestination[j],atomic_load(&brBlinkDestination[j]));
-        atomic_store(&brEvent[n].blinkActual[j],atomic_load(&brBlinkActual[j]));
-    }
-    atomic_store(&brEvent[n].blinkReason,atomic_load(&brBlinkReason));
-    atomic_store(&brEvent[n].blinkApplied,atomic_load(&brBlinkApplied));
     atomic_store(&brEvent[n].slowTimer,atomic_load(&brTimerSnapshot));
     atomic_store(&brEvent[n].engineSlow,brNativeSlowTest?brNativeSlowTest():false);
     atomic_store_explicit(&brEvent[n].commit,n+1,memory_order_release);
@@ -191,7 +169,6 @@ static void brSetFloat(void *p,size_t off,float v) {memcpy((uint8_t *)p+off,&v,s
 static void brSetU32(void *p,size_t off,uint32_t v) {memcpy((uint8_t *)p+off,&v,sizeof v);}
 static void *brActor(void *normal) {return (void *)brPtr(normal,8);}
 static void brStopReady(void *normal,bool handoff);
-static void brObserveBlink(void *actor);
 static const BRMark *brPinnedMark(void *actor) {
     if(brDash.active && brDash.actor==actor)return &brDash.mark;
     if(brCore.armed && brCore.actor==actor && brCore.hadMark)return &brCore.mark;
@@ -313,7 +290,6 @@ static void brPlayerPost(void *actor) {
     (void)brTargetActor(actor,&mark);
     brOriginalPlayerPost(actor);
     (void)brTargetActor(actor,&mark);
-    brObserveBlink(actor);
     atomic_fetch_add(&brPlayerPosts,1);
 }
 static void brSnapshot(void *normal,bool frame) {
@@ -438,63 +414,6 @@ static bool brRestoreDashTarget(void *action) {
         brNativeLinkAssign(active,&brSavedLink);
     return brNativeLinkValid(active) && brMarkEquals(active,&brDash.mark);
 }
-static BRVec3 brPlayerPosition(void *actor) {
-    return (BRVec3){brFloat(actor,0x1770),brFloat(actor,0x1774),brFloat(actor,0x1778)};
-}
-static void brStoreVec(_Atomic(float) out[3],BRVec3 p) {
-    atomic_store(&out[0],p.x);atomic_store(&out[1],p.y);atomic_store(&out[2],p.z);
-}
-static bool brPrepareBlink(void *actor,const BRMark *expected,BRBlinkPlan *plan) {
-    atomic_store(&brBlinkApplied,false);atomic_store(&brBlinkReason,1);
-    if(!brSavedValid(actor) || !brMarkEquals(&brSavedLink,expected))return false;
-    uint64_t handle[3]={0,0,0};
-    bool bound=brNativeBindActor(&brSavedLink,handle),ok=false;
-    if(bound && brPtr(handle,8) && brPtr(handle,8)!=(uintptr_t)actor) {
-        const BRMatrix34 *mtx=brNativeHandleMatrix(handle);
-        if(brMapped((uintptr_t)mtx,sizeof *mtx,VM_PROT_READ)) {
-            BRMatrix34 target;memcpy(&target,mtx,sizeof target);
-            BRVec3 pos={target.v[3],target.v[7],target.v[11]};
-            float offset=brNativeHandleOffset(handle);
-            ok=brPlanBlink(plan,brPlayerPosition(actor),pos,offset);
-        }
-    }
-    brNativeReleaseActor(handle);
-    if(!ok){atomic_store(&brBlinkReason,2);return false;}
-    uintptr_t vt=brPtr(actor,0);
-    if(!brMapped(vt+85u*8u,8,VM_PROT_READ)
-       || brPtr((void *)vt,85u*8u)!=brBase+BR_PLAYER_WARP_RVA) {
-        atomic_store(&brBlinkReason,3);return false;
-    }
-    brStoreVec(brBlinkBefore,plan->before);brStoreVec(brBlinkTarget,plan->target);
-    brStoreVec(brBlinkDestination,plan->destination);brStoreVec(brBlinkActual,plan->before);
-    atomic_store(&brBlinkReason,0);return true;
-}
-static bool brAtBlinkPoint(void *actor,const BRBlinkPlan *plan) {
-    BRVec3 actual=brPlayerPosition(actor);brStoreVec(brBlinkActual,actual);
-    bool ok=brFiniteVec(actual) && brVecDistance(actual,plan->destination)<0.25f;
-    if(ok && plan->move) {
-        BRVec3 root={brFloat(actor,0x3a4),brFloat(actor,0x3b4),brFloat(actor,0x3c4)};
-        ok=brFiniteVec(root) && brVecDistance(root,plan->destination)<0.25f;
-    }
-    return ok;
-}
-static bool brApplyBlink(void *action) {
-    if(!brRestoreDashTarget(action)){atomic_store(&brBlinkReason,1);return false;}
-    if(brDash.blinkApplied)return true;
-    // cd3564 has consumed our native queued warp in the game's own movement
-    // phase. Verify the result here, before starting the native attack.
-    bool ok=brAtBlinkPoint(brActor(action),&brDash.blink);
-    atomic_store(&brBlinkApplied,ok);atomic_store(&brBlinkReason,ok?0u:4u);
-    brDash.blinkApplied=ok;brDash.observeFrames=ok?3u:0u;
-    brEventPush(ok?BR_BLINK_APPLIED:BR_BLINK_REFUSED);
-    return ok;
-}
-static void brObserveBlink(void *actor) {
-    if(!brDash.active || brDash.actor!=actor || !brDash.observeFrames)return;
-    brStoreVec(brBlinkActual,brPlayerPosition(actor));
-    if(brDash.observeFrames==3 || brDash.observeFrames==1)brEventPush(BR_BLINK_OBSERVED);
-    brDash.observeFrames--;
-}
 static bool brReadASDistance(void *actor,float *value) {
     uintptr_t as=brPtr(actor,0x560);
     if(!brMapped(as+0xe0,0x21,VM_PROT_READ))return false;
@@ -531,28 +450,20 @@ static void brEndRushSlow(void *action) {
 }
 static void brRushEnter(void *action) {
     bool owned=brDash.active && brDash.action==action && brDash.actor==brActor(action);
-    if(owned)(void)brApplyBlink(action);
+    // Ensure player+0x1280 points to the pinned mark BEFORE vanilla PlayerCutAfterJust::enter_
+    // runs turnToTargetAndCalcDistance and starts the native CutAfterJust approach AS.
+    if(owned)(void)brRestoreDashTarget(action);
     brOriginalRushEnter(action);
     if(!owned)return;
     brDash.entered=true;
     // Old child leave and animation entry can clear or replace state after the
     // parent request. Bind the pinned mark at the actual native rush boundary.
+    // Do NOT warp and do NOT skip CutAfterJust into CutJustRush: let the native
+    // PlayerCutAfterJust approach animation position Link identically to vanilla TCR Flurry Rush.
     bool restored=brRestoreDashTarget(action),applied=false;
     float distance=0,stored=0;
     if(restored) {
         distance=brNativeRushDistance(action);
-        if(brDash.blinkApplied) {
-            // Original c680a4 starts the first slash by incrementing 1f90,
-            // setting native AS integer 0x2b and requesting CutJustRush. Start
-            // that same native strike after arriving, without another Y edge
-            // or the now-unnecessary opening approach animation.
-            void *actor=brActor(action);void *as=(void *)brPtr(actor,0x560);
-            if(brNativeASInt(as,0x2b,1,0)) {
-                brSetU32(actor,0x1f90,1);
-                brNativePlayAS(-1.0f,actor,"CutJustRush",1);
-                brEventPush(BR_STRIKE_REQUESTED);
-            } else brEventPush(BR_STRIKE_UNAVAILABLE);
-        }
         if(isfinite(distance) && distance>0) {
             // Native c67f04 returns the complete 3D approach distance. Reapply
             // its original AS float slot 0x10 after CutAfterJust AS is started.
@@ -565,7 +476,6 @@ static void brRushEnter(void *action) {
     atomic_store(&brRushDistanceSnapshot,distance);atomic_store(&brASDistanceSnapshot,stored);
     atomic_store(&brRangeAppliedSnapshot,applied);
     brEventPush(applied?BR_RANGE_SET:BR_RANGE_UNAVAILABLE);
-    // A B edge during the queued move is honored at actual rush entry too.
     brEndRushSlow(action);
 }
 static void brRushCalc(void *action) {
@@ -602,7 +512,7 @@ static bool brSelectRush(void *normal) {
         brSetU32(actor,0xc40,flags&~0x200u);
         brNativeAiChange(attack,(const char *)(brBase+0x15edb30u),NULL);
     }
-    bool ok=brCurrentChild(normal)==attack && brCurrentChild(attack)==rush && brDash.blinkApplied;
+    bool ok=brCurrentChild(normal)==attack && brCurrentChild(attack)==rush && brDash.entered;
     if(!ok) {
         uint32_t flags=brU32(actor,0xc40);
         brSetU32(actor,0xc40,(flags&~0x200u)|(old&0x200u));
@@ -617,46 +527,17 @@ static unsigned brRush(void *normal,const BRMark *expected) {
     if(!attack)return BR_REQUEST_FAILED;
     void *rush=brChildWithVtable(attack,brBase+BR_RUSH_VTABLE);
     if(!rush || !brEnsureTarget(normal,expected))return BR_REQUEST_FAILED;
-    BRBlinkPlan plan={0};
-    if(!brPrepareBlink(actor,expected,&plan)){brEventPush(BR_BLINK_REFUSED);return BR_REQUEST_FAILED;}
     brStopReady(normal,true);
     if(brCore.ownsSlow) {
         brClearSlow(normal);brCore.ownsSlow=false;
         if(!brEnsureTarget(normal,expected))return BR_REQUEST_FAILED;
     }
-    brDash.actor=actor;brDash.action=rush;brDash.mark=*expected;brDash.blink=plan;
+    brDash.actor=actor;brDash.action=rush;brDash.mark=*expected;
     brExitReset(&brEarlyExit,atomic_load_explicit(&brButtons,memory_order_relaxed));
-    brDash.active=true;brDash.entered=false;brDash.blinkApplied=false;
-    brDash.pending=plan.move;brDash.pendingFrames=0;brDash.observeFrames=0;
+    brDash.active=true;brDash.entered=false;
     atomic_store(&brRangeAppliedSnapshot,false);
-    if(plan.move) {
-        // The very same producer used by WarpPlayerToDestination. The game
-        // consumes its copy in cd3564, with the correct physics/model timing.
-        // A later normal-state frame observes the committed position; it does
-        // not require a second Y edge and does not replay any input sequence.
-        brNativeQueueWarp(actor,&brDash.blink.transform);
-        return BR_REQUEST_PENDING;
-    }
+    // Enter vanilla PlayerCutAfterJust directly (no QueueWarp), matching native TCR trajectory and strike position.
     return brSelectRush(normal)?BR_REQUEST_EXECUTED:BR_REQUEST_FAILED;
-}
-static void brAdvanceQueued(void *normal,bool input) {
-    void *actor=brActor(normal);
-    if(!input || !brSavedValid(actor) || !brMarkEquals(&brSavedLink,&brDash.mark)) {
-        atomic_store(&brBlinkReason,input?1u:6u);
-        brDash.pending=false;brDash.active=false;brEventPush(BR_BLINK_REFUSED);return;
-    }
-    if(!brCanRush(normal)) {
-        atomic_store(&brBlinkReason,6);brDash.pending=false;brDash.active=false;
-        brEventPush(BR_BLINK_REFUSED);return;
-    }
-    if(brAtBlinkPoint(actor,&brDash.blink)) {
-        brDash.pending=false;
-        brEventPush(brSelectRush(normal)?BR_RUSH:BR_RUSH_FAILED);return;
-    }
-    if(++brDash.pendingFrames>=8) {
-        atomic_store(&brBlinkReason,5);
-        brDash.pending=false;brDash.active=false;brEventPush(BR_BLINK_REFUSED);
-    }
 }
 static const BROps brOps={brTarget,brCanRush,brBeginSlow,brSlowAlive,brClearSlow,brRush,brEventPush};
 
@@ -671,9 +552,7 @@ static void brCalc(void *normal) {
     brPollEarlyExit(actor);
     if(brDash.active && brDash.entered && brDash.actor==actor)brEndRushSlow(brDash.action);
     bool handled;
-    if(brDash.active && brDash.pending && brDash.actor==actor) {
-        brCore.previous=buttons;brAdvanceQueued(normal,input);handled=true;
-    } else if(brDash.active && brDash.entered && brDash.actor==actor) {
+    if(brDash.active && brDash.entered && brDash.actor==actor) {
         // During this owned attack, a B exit must not turn held ZL+Y into a
         // new activation chord and immediately restart the timer we just ended.
         brCore.previous=buttons;handled=false;
@@ -684,10 +563,6 @@ static void brCalc(void *normal) {
 static void brLeave(void *normal) {
     (void)atomic_load_explicit(&brPhase,memory_order_acquire);
     brLeaving=true;brStopReady(normal,false);
-    if(brDash.active && brDash.pending && brDash.actor==brActor(normal)) {
-        brDash.pending=false;brDash.active=false;atomic_store(&brBlinkReason,6);
-        brEventPush(BR_BLINK_REFUSED);
-    }
     if (brCore.actor==brActor(normal)) {
         brCancel(&brCore,&brOps,normal,BR_LEAVE);memset(&brCore,0,sizeof brCore);
     }
@@ -819,13 +694,6 @@ __attribute__((noinline)) static void brTryInstall(void) {
     brOriginalRushLeave=(void *)(base+BR_RUSH_LEAVE_RVA);
     brNativeRushDistance=(void *)(base+BR_RUSH_DISTANCE_RVA);
     brNativeASFloat=(void *)(base+BR_AS_FLOAT_RVA);
-    brNativeASInt=(void *)(base+BR_AS_INT_RVA);
-    brNativePlayAS=(void *)(base+BR_PLAY_AS_RVA);
-    brNativeBindActor=(void *)(base+BR_BIND_ACTOR_RVA);
-    brNativeHandleMatrix=(void *)(base+BR_HANDLE_MATRIX_RVA);
-    brNativeHandleOffset=(void *)(base+BR_HANDLE_OFFSET_RVA);
-    brNativeReleaseActor=(void *)(base+BR_RELEASE_ACTOR_RVA);
-    brNativeQueueWarp=(void *)(base+BR_QUEUED_WARP_RVA);
     // Publish initialized callback context before exposing either vtable hook.
     atomic_store_explicit(&brPhase,2,memory_order_release);
     atomic_store_explicit((_Atomic(uintptr_t) *)leaveSlot,(uintptr_t)brLeave,memory_order_release);
@@ -1032,15 +900,6 @@ static void brReport(void) {
               (unsigned)atomic_load(&e->cacheValid),atomic_load(&e->guide),atomic_load(&e->readyFlag),
               (unsigned)atomic_load(&e->guideAccepted),(double)atomic_load(&e->distance),
               (double)atomic_load(&e->asDistance),(unsigned)atomic_load(&e->rangeApplied));readEvent++;
-        unsigned code=atomic_load(&e->code);
-        if(code==BR_BLINK_APPLIED || code==BR_BLINK_REFUSED || code==BR_BLINK_OBSERVED || code==BR_REQUEST_QUEUED) {
-            brLog(@"blink: applied=%u blink_reason=%u before=(%.3f,%.3f,%.3f) target=(%.3f,%.3f,%.3f) destination=(%.3f,%.3f,%.3f) actual=(%.3f,%.3f,%.3f)",
-                (unsigned)atomic_load(&e->blinkApplied),atomic_load(&e->blinkReason),
-                (double)atomic_load(&e->blinkBefore[0]),(double)atomic_load(&e->blinkBefore[1]),(double)atomic_load(&e->blinkBefore[2]),
-                (double)atomic_load(&e->blinkTarget[0]),(double)atomic_load(&e->blinkTarget[1]),(double)atomic_load(&e->blinkTarget[2]),
-                (double)atomic_load(&e->blinkDestination[0]),(double)atomic_load(&e->blinkDestination[1]),(double)atomic_load(&e->blinkDestination[2]),
-                (double)atomic_load(&e->blinkActual[0]),(double)atomic_load(&e->blinkActual[1]),(double)atomic_load(&e->blinkActual[2]));
-        }
     }
     if(reports++%10==0) {
         brLog(@"input_reads=%llu normal_frames=%llu buttons=0x%llx actor=%p native_slow_timer=%.3f foreground=%u engine_slow_test=%u link_valid=%u link_unit=%p link_id=0x%x link_flags=0x%x target_valid_frames=%llu source_unit=%p source_id=0x%x source_valid=%u chosen_source=%u cache_unit=%p cache_id=0x%x cache_valid=%u guide=0x%x ready_flag=0x%x guide_api_ok=%u",
@@ -1082,8 +941,8 @@ __attribute__((constructor)) static void brLoad(void) {
         dispatch_async(brQueue,^{@autoreleasepool {
             NSString *documents=NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject;
             if(documents){NSString *path=[documents stringByAppendingPathComponent:@"BotWCombatRush.log"];brFile=fopen(path.fileSystemRepresentation,"w");}
-            brLog(@"loaded EXPERIMENTAL v0.8; trigger=ZL+Y+B; fresh B exits owned rush slow/effect through native cleanup; native queued warp and first strike retained; pinned existing target required; target=BOTW 1.9.0 guest cd57b23fa4bbad65803d9788c01821ee; new B exit device verification pending");
-            brLog(@"%@",brBoot);brLog(@"Hold ZL; Y+B requests the original Y guide immediately for a valid stored target. Release activation Y/B, then press Y once for native queued position commit + original rush. A fresh B cancels readiness or exits slow/effect during the owned rush; queued-move B exits at rush entry. No fabricated B/Y input or animation switch. Owned readiness slow ends within five seconds; a B exit cannot restart from held ZL+Y. Blink records intended and actual positions.");
+            brLog(@"loaded EXPERIMENTAL v0.9 (native TCR CutAfterJust, no QueueWarp); trigger=ZL+Y+B; fresh B exits owned rush slow/effect through native cleanup; vanilla PlayerCutAfterJust approach and strike positioning preserved; pinned existing target required; target=BOTW 1.9.0 guest cd57b23fa4bbad65803d9788c01821ee");
+            brLog(@"%@",brBoot);brLog(@"Hold ZL; Y+B requests the original Y guide immediately for a valid stored target. Release activation Y/B, then press Y once for direct native PlayerCutAfterJust TCR approach + rush (no QueueWarp, no forced CutJustRush skip). A fresh B cancels readiness or exits slow/effect during the owned rush. No fabricated B/Y input or forced animation switch.");
             brLogTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,brQueue);
             dispatch_source_set_timer(brLogTimer,dispatch_time(DISPATCH_TIME_NOW,0),NSEC_PER_SEC,NSEC_PER_MSEC*50);
             dispatch_source_set_event_handler(brLogTimer,^{@autoreleasepool {brReport();}});dispatch_resume(brLogTimer);
