@@ -60,10 +60,12 @@ LABEL_MAP = {
     "DM_PSO_PREBUILD": "启动前管线预编译",
     "DM_NVN_ENC_THREAD": "独立渲染编码线程",
     "DM_FPS_HOLD": "掉帧时保持节奏",
+    "DM_GPU_KEEP": "GPU 防降频保活",
     "DM_METAL_HUD": "Metal 性能监控 HUD",
 }
 NOTE_MAP = {
     "DM_DYNAMIC_RESOLUTION": "负载高时允许游戏自动降低分辨率；关闭则始终保持当前主机模式的完整分辨率。",
+    "DM_RENDER_SCALE": "按比例缩放 3D 渲染分辨率并保持 1080p HUD 锐利。雨天/红月追求更稳 60 帧推荐 0.85 或 0.80。",
     "DM_PRESENT_UPSCALE": "MetalFX 会增加 GPU 耗时与发热，60 帧游玩推荐保持「标准」。",
     "DM_HDR": "在支持 HDR（EDR）的屏幕上呈现更亮画面，同时会增加功耗与发热。",
     "DM_PICTURE_FIT": "「填充」会裁剪 16:9 画面以铺满屏幕，边缘的血条、字幕或小地图可能被裁掉。",
@@ -72,6 +74,8 @@ NOTE_MAP = {
     "DM_PRESENT_SNAP": "大幅提升 60 帧稳定性，最多增加约 1 帧显示延迟（推荐开启）。",
     "DM_PSO_MTL4": "启用 Metal 4 离线管线库以减少着色器卡顿，会占用更多内存（推荐开启）。",
     "DM_PSO_PREBUILD": "首次启动时会一次性预编译管线，可能等待几分钟。",
+    "DM_FPS_HOLD": "开启时连续掉帧会暂切 30 帧以保持节奏；关闭可杜绝 30 帧降频锁死，雨天/红月偶发掉帧仍维持正常游戏速度。",
+    "DM_GPU_KEEP": "防止 iOS GPU 降频导致卡在 30 帧。「掉帧快速恢复」60 帧零开销；「全程高稳频」仅机身低温时主动维持高 GPU 频率，机身温热或低电量会自动暂停。",
 }
 OPT_MAP = {
     "30 fps": "30 帧",
@@ -84,6 +88,8 @@ OPT_MAP = {
     "MetalFX": "MetalFX 空间放大",
     "Game's own": "游戏默认",
     "Off": "关闭",
+    "Reactive recovery (Recommended)": "掉帧快速恢复（推荐）",
+    "Always high clock (Experimental)": "全程高稳频（实验）",
     "BT.2446": "BT.2446 映射",
     "Game's HDR": "游戏原生 HDR",
     "Fit": "适应屏幕（不裁剪）",

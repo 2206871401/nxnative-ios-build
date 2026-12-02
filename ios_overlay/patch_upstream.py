@@ -363,6 +363,10 @@ def apply_overlay(nxnative_dir: Path, k1_hex: str, k2_hex: str, strip_mode: str 
     patch_stage_resources(ios_dir / "tools" / "stage_resources.sh")
     patch_build_ipa_sh(ios_dir / "tools" / "build_ipa.sh", strip_mode=strip_mode)
 
+    # Apply DMSH_CHAIN-preserving NVN 60fps stability & GPU DVFS backports
+    import patch_nvn_perf
+    patch_nvn_perf.apply_nvn_perf_patches(nxnative_dir)
+
 
 def main():
     if len(sys.argv) < 2:
