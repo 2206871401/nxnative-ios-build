@@ -1,4 +1,5 @@
 #include "FlyingRaijinCore.h"
+#include "TravelProfile.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -83,5 +84,15 @@ int main(void) {
     s=initial();place(&s);r=FRUpdate(&s,frame(1,0,0,0,0));
     assert(r.anchorCleared && r.reason==FR_REASON_CLOCK);
     puts("PASS: rejected coordinates, NaN positions, player/scene changes and clock rollback never leave usable stale anchors");
+
+    bool hasAttack=false,hasTalk=false;
+    for(unsigned i=0;i<sizeof FR_TRAVEL_VTABLES/sizeof FR_TRAVEL_VTABLES[0];i++) {
+        if(FR_TRAVEL_VTABLES[i]==FR_ATTACK_VTABLE)hasAttack=true;
+        if(FR_TRAVEL_VTABLES[i]==0x1cd3768u)hasTalk=true;
+    }
+    assert(hasAttack && !hasTalk);
+    assert(FRNeedsFallReset(FR_ATTACK_VTABLE));
+    assert(!FRNeedsFallReset(0x1cd4088u) && !FRNeedsFallReset(0x1ccfff8u));
+    puts("PASS: TravelProfile allows PlayerAttack with Fall cleanup while keeping PlayerTalk excluded");
     return 0;
 }

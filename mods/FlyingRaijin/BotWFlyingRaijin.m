@@ -143,17 +143,21 @@ static void frSelectionOnTransition(void) {
 }
 static bool frRestoreSelectedRune(void) {
     if(atomic_load(&frMenuOpen))return false;
-    uint64_t old=atomic_load(&frSelectionState);if(!FRSelectionCanRestore(old))return false;
     void *manager=frRuneManager();if(!manager)return false;
+    int current=frRuneGet(manager);
+    uint64_t old=atomic_load(&frSelectionState);
+    if(!FRSelectionNeedsRestore(old,current))return false;
     uint64_t claim=FRSelectionClaim(old);
     if(!atomic_compare_exchange_strong(&frSelectionState,&old,claim))return false;
     // A menu that opened during the claim gets priority over restoration.
-    bool ok=false;
+    bool ok=false,changed=false;
     if(!atomic_load(&frMenuOpen)) {
-        if(frRuneGet(manager)!=FR_RUNE_ID)frRuneSet(manager,FR_RUNE_ID);
+        if(frRuneGet(manager)!=FR_RUNE_ID){frRuneSet(manager,FR_RUNE_ID);changed=true;}
         ok=frRuneGet(manager)==FR_RUNE_ID;
-        if(ok){atomic_store(&frSelectionHUDDirty,true);atomic_fetch_add(&frRuneRestores,1);}
-        else atomic_fetch_add(&frRuneRestoreFailures,1);
+        if(ok) {
+            if(changed || (old&FR_SEL_PENDING))atomic_store(&frSelectionHUDDirty,true);
+            if(changed)atomic_fetch_add(&frRuneRestores,1);
+        } else atomic_fetch_add(&frRuneRestoreFailures,1);
     }
     uint64_t expected=claim;
     atomic_compare_exchange_strong(&frSelectionState,&expected,FRSelectionFinish(claim,ok));
@@ -244,15 +248,23 @@ static void frPost(void *actor) {
     FRVec3 pos=frPosition(actor);frPublish(frPublishedPos,pos);
     void *normal=frNormal(actor);
     bool foreground=atomic_load(&frForeground),menu=atomic_load(&frMenuOpen);
-    if(foreground && normal && !menu && !stale) {
-        (void)frRestoreSelectedRune();frObserveStableRune();
+    if(foreground && normal && !menu) {
+        if(stale && (atomic_load(&frSelectionState)&FR_SEL_WANT)) {
+            frSelectionOnTransition();
+            atomic_store(&frSelectionHUDDirty,true);
+        }
+        (void)frRestoreSelectedRune();
+        if(!stale)frObserveStableRune();
     }
     int rune=frCurrentRune();atomic_store(&frSelectedRune,rune);
     bool ownQueue=frCore.pending && frActor==actor;
     bool busy=(frU32(actor,0xce0)&0x80)!=0;
     bool release=false,travel=normal && frTravelState(normal,actor,&release);
+    // Allow Flying Raijin during melee attacks (PlayerAttack) and combat
+    // slow-mo/bullet-time (Flurry Rush, midair bow, dodge-ready) as well;
+    // keep the foreign-warp guard (busy && !ownQueue) so an in-flight
+    // CombatRush or native warp is never overwritten.
     unsigned blocked=!foreground?1u:menu?2u:!normal?3u:stale?4u:!travel?5u:
-        (frU32(actor,0xc40)&0xe000)?6u:(frU32(actor,0xc4c)&0x100)?7u:
         (busy && !ownQueue)?8u:0u;
     bool allowed=blocked==0;
     atomic_store(&frBlockReason,blocked);
@@ -382,6 +394,7 @@ static void frUiEnter(void *screen) {
     // Re-entrant menu entry/category rebuilding must never let native code
     // resize/free the static extension buffer from a preceding entry.
     if(screen==frScreen && frSavedSlots)frRestoreSlots(screen);
+    if(atomic_load(&frEnabled))(void)frRestoreSelectedRune();
     atomic_store(&frMenuOpen,true);
     frOriginalUiEnter(screen);
     if(!atomic_load(&frEnabled) || frU32(screen,0x3738)!=4 || frSavedSlots)return;
@@ -416,11 +429,15 @@ static void frUiLeave(void *p) {
     // Keep the extra entry available to native UI readers while closed.
     // Restore only before native rebuilding, stage unloading or destruction.
     // Do not turn the selected custom slot into the first vanilla slot here.
-    if(atomic_load(&frEnabled) && frU32(p,0x3738)==4) {
+    bool runeMenu=atomic_load(&frEnabled) && frU32(p,0x3738)==4;
+    if(runeMenu) {
+        void *manager=frRuneManager();if(manager)frRememberRuneChoice(frRuneGet(manager));
+    }
+    frOriginalUiLeave(p);
+    if(runeMenu) {
         void *manager=frRuneManager();if(manager)frRememberRuneChoice(frRuneGet(manager));
     }
     atomic_store(&frMenuOpen,false);
-    frOriginalUiLeave(p);
 }
 static void frUiUnload(void *p) {
     if(atomic_load(&frEnabled))frSelectionOnTransition();
@@ -433,8 +450,9 @@ static void frUiDtor(void *p){frRestoreSlots(p);if(frScreen==p)frScreen=NULL;frO
 static void frUiDelete(void *p){frRestoreSlots(p);if(frScreen==p)frScreen=NULL;frOriginalUiDelete(p);}
 static void frSyncSelectionHUD(void *p,int rune) {
     if(atomic_load(&frMenuOpen))return;
-    if(atomic_exchange(&frSelectionHUDDirty,false))frHudRequested=false;
-    if(rune==FR_RUNE_ID && frU32(p,0x3700)!=FR_RUNE_ID) {
+    bool dirty=atomic_exchange(&frSelectionHUDDirty,false);
+    if(dirty)frHudRequested=false;
+    if(rune==FR_RUNE_ID && (dirty || frU32(p,0x3700)!=FR_RUNE_ID)) {
         frUiDisplayRune(p,FR_RUNE_ID);frHudRequested=false;
     }
 }
@@ -544,7 +562,9 @@ __attribute__((noinline)) static void frTryInstall(void) {
        !frFingerprint(base,FR_CHARACTER_WARP_RVA,FR_SIG_CHARACTER_WARP,sizeof FR_SIG_CHARACTER_WARP))goto reject;
     if(!frMapped(base+FR_PLAYER_VTABLE,86*8,VM_PROT_READ) ||
        frPtr((void *)(base+FR_PLAYER_VTABLE),70*8)!=base+FR_LEGACY_SLOT70 ||
-       frPtr((void *)(base+FR_PLAYER_VTABLE),85*8)!=base+FR_PLAYER_WARP_RVA)goto reject;
+       frPtr((void *)(base+FR_PLAYER_VTABLE),85*8)!=base+FR_PLAYER_WARP_RVA ||
+       !frMapped(base+FR_ATTACK_VTABLE,13*8,VM_PROT_READ) ||
+       frPtr((void *)(base+FR_ATTACK_VTABLE),12*8)!=base+FR_ATTACK_ENTER_RVA)goto reject;
     FRChainView v={.nativePost=base+FR_PLAYER_POST_RVA,.slotAddress=base+FR_PLAYER_VTABLE+69*8,
         .profilesVerified=true,.slotWritable=true};
     v.slotValue=frPtr((void *)v.slotAddress,0);
@@ -634,12 +654,12 @@ __attribute__((constructor)) static void frLoad(void) {
             NSURL *documents=[[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
             NSURL *log=[documents URLByAppendingPathComponent:@"BotWFlyingRaijin.log"];
             frFile=fopen(log.path.fileSystemRepresentation,"a");
-            frLog(@"[BotWFlyingRaijin] scene-selection 0.5 loaded %@",NSDate.date);
-            frLog(@"New native rune ID 8 / 飞雷神; fresh L only when selected. Radius 80.0; TTL 60s. Teleports use original queued warp and readback. Logical anchors; no particle or custom-icon dependency. Device collision behavior is not pre-validated. No fabricated input, no _fill call, no slot 70 hook.");
+            frLog(@"[BotWFlyingRaijin] attack-trigger & fast-travel-memory 0.6 loaded %@",NSDate.date);
+            frLog(@"New native rune ID 8 / 飞雷神; fresh L only when selected. Radius 80.0; TTL 60s. Allowed during traversal, melee attacks (PlayerAttack with clean Fall leave), flurry rush and bullet-time. Teleports use original queued warp and readback. No fabricated input, no _fill call, no slot 70 hook.");
             frLog(@"events: 1=placed 2=queued 3=swap-confirmed 4=rune-list-appended 101=anchor-commit-failed 102=Fall-transition-failed 103=queue-rejected; 20+reason=cancel 30+reason=expiry. phase: 0=waiting 1=installing 2=installed 3=refused.");
-            frLog(@"block: 0=allowed 1=background 2=rune-wheel-open 3=no-normal-AI 4=timing-gap 5=not-traversal 6=combat-rush 7=combat-ready 8=foreign-warp. Close the rune wheel, release L and press again; first L stores coordinates, subsequent L requests return.");
+            frLog(@"block: 0=allowed 1=background 2=rune-wheel-open 3=no-normal-AI 4=timing-gap 5=not-traversal-or-attack 8=foreign-warp. Close the rune wheel, release L and press again; first L stores coordinates, subsequent L requests return.");
             frLog(@"UI uses the existing Obj_Camera stock icon for ID8. Restored capture-part adapters; no FS hooks or custom texture. ui_rows should equal vanilla_rows+1. icon_status=3 means request issued, not GPU-rendered confirmation.");
-            frLog(@"Session selection survives the native saved-rune reload on scene changes. Explicit rune-menu choices take priority. Restoration uses the native runtime setter; save-data values are not modified. Existing scene-change anchor cleanup is retained.");
+            frLog(@"Session selection survives map fast-travel, shrine warps, and saved-rune reloads even when overworld warps bypass UI unload/reload. Only explicit rune-wheel choices clear ID8. Restoration uses the native runtime setter; save-data values are not modified.");
             frLog(@"Optional native Chemical_BlueFire visual follows the logical anchor. No fire actor, heat/damage component or collision body. Visual failures never clear/accept/reject a coordinate mark or teleport. flame_status: 0=no-mark 1=no-user 2=user-not-ready 3=resource-disabled 4=emit-failed 5=handle-live 7=deferred 10=visual-ABI-mismatch. A live handle does not prove visible GPU output.");
             frSetup();frLog(@"%@",frBoot);
             frTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,frLogQueue);
