@@ -33,6 +33,7 @@ private final class NativeDocumentPicker: NSObject, UIDocumentPickerDelegate, UI
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: asCopy)
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
+        picker.overrideUserInterfaceStyle = .dark
         let helper = NativeDocumentPicker(onPick: onPick)
         picker.delegate = helper
         picker.presentationController?.delegate = helper
@@ -44,10 +45,12 @@ private final class NativeDocumentPicker: NSObject, UIDocumentPickerDelegate, UI
         let cb = onPick
         Self.active = nil
         guard let url = urls.first else { return }
+        fputs("launcher: documentPicker picked \(url.path)\n", stderr)
         DispatchQueue.main.async { cb(url) }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        fputs("launcher: documentPicker cancelled\n", stderr)
         Self.active = nil
     }
 

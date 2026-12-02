@@ -230,7 +230,7 @@ final class ResourcePackManager: ObservableObject {
 
         Self.excludeFromBackup(gd)
         Self.excludeFromBackup(sh)
-        return "资源包导入完成！"
+        return "资源包导入完成！原 .zip 压缩包可安全删除以释放存储空间。"
     }
 
     private func finishImport(message: String, completion: @escaping (Result<String, Error>) -> Void) {

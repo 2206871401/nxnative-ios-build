@@ -242,10 +242,11 @@ enum StreamZipArchive {
         }
 
         for entry in entries {
-            guard let dstURL = destinationForEntry(entry) else { continue }
+            try autoreleasepool {
+            guard let dstURL = destinationForEntry(entry) else { return }
             if entry.isDirectory {
                 try ensureDir(dstURL)
-                continue
+                return
             }
             try ensureDir(dstURL.deletingLastPathComponent())
 
@@ -338,6 +339,7 @@ enum StreamZipArchive {
                 doneBytes += 1
             } else if UInt32(truncatingIfNeeded: crc) != entry.crc32 {
                 throw StreamZipError.crcMismatch(entry.name)
+            }
             }
         }
 
