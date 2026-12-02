@@ -24,6 +24,34 @@ final class ResourcePackManager: ObservableObject {
 
     init() {
         refreshStatus()
+        DispatchQueue.global(qos: .utility).async {
+            Self.sweepStaleTempInbox()
+        }
+    }
+
+    static func removeTempInboxCopyIfNeeded(_ url: URL) {
+        let tmpRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = tmpRoot.hasSuffix("/") ? tmpRoot : tmpRoot + "/"
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        if resolved.hasPrefix(prefix) {
+            try? FileManager.default.removeItem(at: url)
+            fputs("resource import: cleaned temp copy \(url.lastPathComponent)\n", stderr)
+        }
+    }
+
+    private static func sweepStaleTempInbox() {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+        guard let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.isDirectoryKey], options: []) else {
+            return
+        }
+        for item in items where item.lastPathComponent.hasSuffix("-Inbox") {
+            if let files = try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: nil, options: []) {
+                for f in files {
+                    try? fm.removeItem(at: f)
+                }
+            }
+        }
     }
 
     func refreshStatus() {
@@ -94,11 +122,12 @@ final class ResourcePackManager: ObservableObject {
             }
         }
 
-        // 4. Detect any .zip packs dropped directly into Documents/ via Files app or Finder
+        // 4. Detect any .zip / .botwpack packs dropped directly into Documents/ via Files app or Finder
         var detectedZips: [URL] = []
         if let items = try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            let exts: Set<String> = ["zip", "botwpack", "pack"]
             detectedZips = items
-                .filter { $0.pathExtension.lowercased() == "zip" }
+                .filter { exts.contains($0.pathExtension.lowercased()) }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent }
         }
 
@@ -116,7 +145,7 @@ final class ResourcePackManager: ObservableObject {
         if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
 
-    func importResourcePack(from pickedURL: URL, completion: @escaping (Result<String, Error>) -> Void) {
+    func importResourcePack(from pickedURL: URL, isTemporaryCopy: Bool = false, completion: @escaping (Result<String, Error>) -> Void) {
         guard !isImporting else { return }
         DispatchQueue.main.async {
             self.isImporting = true
@@ -129,20 +158,29 @@ final class ResourcePackManager: ObservableObject {
             let accessed = pickedURL.startAccessingSecurityScopedResource()
             defer {
                 if accessed { pickedURL.stopAccessingSecurityScopedResource() }
+                if isTemporaryCopy { Self.removeTempInboxCopyIfNeeded(pickedURL) }
                 DispatchQueue.main.async {
                     UIApplication.shared.isIdleTimerDisabled = false
                 }
             }
 
-            fputs("resource import: start \(pickedURL.path)\n", stderr)
+            fputs("resource import: start \(pickedURL.path) (tmp=\(isTemporaryCopy))\n", stderr)
             var coordError: NSError?
             var innerError: Error?
             var successMsg: String?
 
-            let coordinator = NSFileCoordinator()
-            coordinator.coordinate(readingItemAt: pickedURL, options: [.withoutChanges], error: &coordError) { readURL in
+            if accessed {
+                let coordinator = NSFileCoordinator()
+                coordinator.coordinate(readingItemAt: pickedURL, options: [.withoutChanges], error: &coordError) { readURL in
+                    do {
+                        successMsg = try self.extractPack(at: readURL)
+                    } catch {
+                        innerError = error
+                    }
+                }
+            } else {
                 do {
-                    successMsg = try self.extractPack(at: readURL)
+                    successMsg = try self.extractPack(at: pickedURL)
                 } catch {
                     innerError = error
                 }

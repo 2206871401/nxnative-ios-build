@@ -353,7 +353,7 @@ private struct LauncherView: View {
                 if !resources.isComplete && !resources.isImporting, let localZip = resources.localZipPacks.first {
                     Button {
                         ShaderCacheHelper.shared.executeIfReady({
-                            runResourceImport(url: localZip)
+                            runResourceImport(url: localZip, isTemporaryCopy: false)
                         }, onFail: {
                             isAuthorized = false
                             showingBindSheet = true
@@ -497,14 +497,16 @@ private struct LauncherView: View {
     }
 
     private func presentResourcePicker() {
-        // asCopy: false is essential so iOS does not stall trying to copy a 17 GB archive before invoking delegate.
-        NativeDocumentPicker.present(contentTypes: [.zip, .archive, .data], asCopy: false) { url in
-            runResourceImport(url: url)
+        // asCopy: true (UIDocumentPickerModeImport) works reliably across third-party signing tools on iOS 26/27
+        // where open-in-place (asCopy: false) is silently rejected by fileproviderd.
+        // The temporary Inbox copy in tmp/ is automatically deleted after extraction completes.
+        NativeDocumentPicker.present(contentTypes: [.zip, .archive, .data], asCopy: true) { url in
+            runResourceImport(url: url, isTemporaryCopy: true)
         }
     }
 
-    private func runResourceImport(url: URL) {
-        resources.importResourcePack(from: url) { res in
+    private func runResourceImport(url: URL, isTemporaryCopy: Bool) {
+        resources.importResourcePack(from: url, isTemporaryCopy: isTemporaryCopy) { res in
             switch res {
             case .success(let msg):
                 let extra = resources.isComplete ? "" : "\n\n仍缺少：\n" + resources.missingItems.joined(separator: "\n")
@@ -519,6 +521,7 @@ private struct LauncherView: View {
         NativeDocumentPicker.present(contentTypes: [.zip, .archive, .data], asCopy: true) { url in
             saveBusy = true
             DispatchQueue.global(qos: .userInitiated).async {
+                defer { ResourcePackManager.removeTempInboxCopyIfNeeded(url) }
                 do {
                     let msg = try SaveArchiveManager.importSaveArchive(from: url)
                     DispatchQueue.main.async {
