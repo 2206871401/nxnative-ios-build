@@ -242,34 +242,37 @@ def patch_launcher_row_swift(row_swift: Path):
 def patch_project_yml(project_yml: Path, strip_mode: str = "dylib_compat"):
     text = project_yml.read_text(encoding="utf-8")
 
-    # Replace DEBUG_INFORMATION_FORMAT: dwarf with Release symbol stripping settings
+    # Replace DEBUG_INFORMATION_FORMAT: dwarf with Release build settings.
+    # Disable Xcode's implicit Strip phase (DEPLOYMENT_POSTPROCESSING/STRIP_INSTALLED_PRODUCT/COPY_PHASE_STRIP = NO)
+    # because Xcode strips exported C globals on MH_EXECUTE targets; instead build_ipa.sh runs
+    # `xcrun strip -u -r -s exported_symbols.txt` (or `xcrun strip` for mode=all) right before ad-hoc codesign.
     old_dbg = "      DEBUG_INFORMATION_FORMAT: dwarf"
     assert old_dbg in text, "DEBUG_INFORMATION_FORMAT: dwarf not found in project.yml"
 
     if strip_mode == "all":
         strip_block = """      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
-      DEPLOYMENT_POSTPROCESSING: YES
-      STRIP_INSTALLED_PRODUCT: YES
-      STRIP_STYLE: all
+      DEPLOYMENT_POSTPROCESSING: NO
+      STRIP_INSTALLED_PRODUCT: NO
+      COPY_PHASE_STRIP: NO
       STRIP_SWIFT_SYMBOLS: YES
       DEAD_CODE_STRIPPING: YES
-      COPY_PHASE_STRIP: YES
       SWIFT_COMPILATION_MODE: wholemodule
+      SWIFT_OPTIMIZATION_LEVEL: -O
       OTHER_LDFLAGS: $(inherited) -lz"""
     else:
         strip_block = """      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
-      DEPLOYMENT_POSTPROCESSING: YES
-      STRIP_INSTALLED_PRODUCT: YES
-      STRIP_STYLE: non-global
+      DEPLOYMENT_POSTPROCESSING: NO
+      STRIP_INSTALLED_PRODUCT: NO
+      COPY_PHASE_STRIP: NO
       STRIP_SWIFT_SYMBOLS: YES
       DEAD_CODE_STRIPPING: YES
-      COPY_PHASE_STRIP: YES
       SWIFT_COMPILATION_MODE: wholemodule
-      OTHER_LDFLAGS: $(inherited) -lz -Wl,-exported_symbols_list,$(SRCROOT)/exported_symbols.txt"""
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      OTHER_LDFLAGS: $(inherited) -lz -Wl,-u,_g_mod -Wl,-u,_g_nmod -Wl,-u,_dm_cheats_keys"""
 
     text = text.replace(old_dbg, strip_block, 1)
     project_yml.write_text(text, encoding="utf-8")
-    print(f"[overlay] Updated project.yml with symbol stripping (mode={strip_mode}) + -lz")
+    print(f"[overlay] Updated project.yml with explicit post-link strip settings (mode={strip_mode}) + -lz")
 
 
 def patch_stage_resources(stage_sh: Path):
@@ -290,7 +293,7 @@ def patch_stage_resources(stage_sh: Path):
     print("[overlay] Patched stage_resources.sh for DM_SLIM_SHELL=YES")
 
 
-def patch_build_ipa_sh(build_sh: Path):
+def patch_build_ipa_sh(build_sh: Path, strip_mode: str = "dylib_compat"):
     text = build_sh.read_text(encoding="utf-8")
     old_map = 'MAPS+=("$P/msl/$MSLDIR=$MSL_IOS/$MSLDIR" "$P=$APP")'
     assert old_map in text, "MSL map line not found in build_ipa.sh"
@@ -315,15 +318,25 @@ def patch_build_ipa_sh(build_sh: Path):
     app_strip = (
         app_anchor
         + '\nif [ "${DM_SLIM_SHELL:-NO}" = YES ]; then\n'
-        + '  BEFORE=$(nm "$APP/DmIOS" 2> /dev/null | wc -l | tr -d " ")\n'
-        + '  strip -x "$APP/DmIOS" 2> /dev/null || true\n'
-        + '  AFTER=$(nm "$APP/DmIOS" 2> /dev/null | wc -l | tr -d " ")\n'
-        + '  t "slim shell: stripped local symbols in DmIOS (nm lines $BEFORE -> $AFTER; exported mod globals kept by the exported_symbols_list link)"\n'
+        + f'  SMODE=${{DM_STRIP_MODE:-{strip_mode}}}\n'
+        + '  BEFORE_ALL=$(xcrun nm "$APP/DmIOS" 2>&1 | wc -l | tr -d " ")\n'
+        + '  BEFORE_GLB=$(xcrun nm -gU "$APP/DmIOS" 2>&1 | wc -l | tr -d " ")\n'
+        + '  t "slim shell: pre-strip DmIOS symbols: total=$BEFORE_ALL global_defined=$BEFORE_GLB"\n'
+        + '  xcrun nm "$APP/DmIOS" | grep -E " (_g_mod|_g_nmod|_dm_cheats_keys)$" | while IFS= read -r ln; do t "  pre-strip: $ln"; done\n'
+        + '  if [ "$SMODE" = all ]; then\n'
+        + '    xcrun strip "$APP/DmIOS" || die "xcrun strip failed"\n'
+        + '  else\n'
+        + '    xcrun strip -u -r -s "$IOS_SOURCE/exported_symbols.txt" "$APP/DmIOS" || die "xcrun strip -u -r -s failed"\n'
+        + '  fi\n'
+        + '  AFTER_ALL=$(xcrun nm "$APP/DmIOS" 2>&1 | wc -l | tr -d " ")\n'
+        + '  AFTER_GLB=$(xcrun nm -gU "$APP/DmIOS" 2>&1 | wc -l | tr -d " ")\n'
+        + '  t "slim shell: post-strip DmIOS symbols (mode=$SMODE): total=$AFTER_ALL global_defined=$AFTER_GLB"\n'
+        + '  xcrun nm -gU "$APP/DmIOS" | head -n 30 | while IFS= read -r ln; do t "  post-strip global: $ln"; done\n'
         + 'fi'
     )
     text = text.replace(app_anchor, app_strip, 1)
     build_sh.write_text(text, encoding="utf-8")
-    print("[overlay] Patched build_ipa.sh for DM_SLIM_SHELL=YES")
+    print(f"[overlay] Patched build_ipa.sh for DM_SLIM_SHELL=YES (strip_mode={strip_mode})")
 
 
 def apply_overlay(nxnative_dir: Path, k1_hex: str, k2_hex: str, strip_mode: str = "dylib_compat"):
@@ -348,7 +361,7 @@ def apply_overlay(nxnative_dir: Path, k1_hex: str, k2_hex: str, strip_mode: str 
     patch_launcher_row_swift(src_dir / "LauncherRow.swift")
     patch_project_yml(ios_dir / "project.yml", strip_mode=strip_mode)
     patch_stage_resources(ios_dir / "tools" / "stage_resources.sh")
-    patch_build_ipa_sh(ios_dir / "tools" / "build_ipa.sh")
+    patch_build_ipa_sh(ios_dir / "tools" / "build_ipa.sh", strip_mode=strip_mode)
 
 
 def main():

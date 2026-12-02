@@ -164,8 +164,214 @@ def localize_launcher_json(raw: bytes) -> bytes:
     return json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
 
 
+REQUIRED_NPAD_SWFORCE_NAMES = (
+    b"_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj",
+    b"_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj",
+    b"_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj",
+    b"_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj",
+    b"_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj",
+    b"_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj",
+)
+
+
+def verify_macho_dylib_abi(exe_path: Path, strip_mode: str):
+    """Parse Payload/DmIOS.app/DmIOS directly using the exact Mach-O checks performed
+    at runtime by BotWCombatRush.dylib, BotWForwardSlide.dylib, and BotWFlyingRaijin.dylib."""
+    data = exe_path.read_bytes()
+    magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, _ = struct.unpack_from("<IIIIIIII", data, 0)
+    assert magic == 0xFEEDFACF, f"Not 64-bit Mach-O: magic={magic:#x}"
+    assert cputype == 0x0100000C, f"Not ARM64 Mach-O: cputype={cputype:#x}"
+    assert filetype == 2, f"Not MH_EXECUTE: filetype={filetype}"
+    assert ncmds <= 4096 and sizeofcmds <= 1024 * 1024, f"Mach-O load commands out of mod bounds: ncmds={ncmds} sizeofcmds={sizeofcmds}"
+
+    symtab = None
+    chained_fixups_off = None
+    segments = []  # (idx, segname, vmaddr, vmsize, fileoff, filesize, initprot)
+    sections = {}  # (segname, sectname) -> (addr, size, fileoff, initprot, seg_idx)
+
+    off = 32
+    seg_idx = 0
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == 0x2 and cmdsize == 24:  # LC_SYMTAB
+            symtab = struct.unpack_from("<IIII", data, off + 8)
+        elif cmd == 0x80000034 and cmdsize == 16:  # LC_DYLD_CHAINED_FIXUPS
+            chained_fixups_off, _ = struct.unpack_from("<II", data, off + 8)
+        elif cmd == 0x19:  # LC_SEGMENT_64
+            segname = data[off + 8 : off + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
+            vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, sflags = struct.unpack_from("<QQQQIIII", data, off + 24)
+            segments.append((seg_idx, segname, vmaddr, vmsize, fileoff, filesize, initprot))
+            sect_off = off + 72
+            for _s in range(nsects):
+                sectname = data[sect_off : sect_off + 16].split(b"\x00", 1)[0].decode("ascii", "replace")
+                s_segname = data[sect_off + 16 : sect_off + 32].split(b"\x00", 1)[0].decode("ascii", "replace")
+                s_addr, s_size, s_fileoff = struct.unpack_from("<QQI", data, sect_off + 32)
+                sections[(s_segname, sectname)] = (s_addr, s_size, s_fileoff, initprot, seg_idx)
+                sect_off += 80
+            seg_idx += 1
+        off += cmdsize
+
+    assert symtab is not None, "Missing LC_SYMTAB in DmIOS"
+    symoff, nsyms, stroff, strsize = symtab
+    assert nsyms <= 1_000_000 and strsize <= 128 * 1024 * 1024, f"LC_SYMTAB out of bounds: nsyms={nsyms} strsize={strsize}"
+
+    text_sect = sections.get(("__TEXT", "__text"))
+    cstr_sect = sections.get(("__TEXT", "__cstring"))
+    swforce_sect = sections.get(("__DATA", "swforce"))
+    text_seg = next((s for s in segments if s[1] == "__TEXT"), None)
+    linkedit_seg = next((s for s in segments if s[1] == "__LINKEDIT"), None)
+    assert text_sect and cstr_sect and text_seg and linkedit_seg, "Missing required __TEXT/__LINKEDIT sections"
+
+    # Walk LC_SYMTAB with exact same filter as BotWCombatRush / BotWForwardSlide / BotWFlyingRaijin:
+    # (n_type & N_STAB) == 0 && (n_type & N_TYPE) == N_SECT
+    strtab = data[stroff : stroff + strsize]
+    defined_syms = {}
+    defined_total = 0
+    defined_ext = 0
+    undef_total = 0
+    leaked = set()
+
+    for i in range(nsyms):
+        n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", data, symoff + i * 16)
+        if n_type & 0xE0:  # N_STAB
+            continue
+        if n_strx == 0 or n_strx >= strsize:
+            continue
+        end = strtab.find(b"\x00", n_strx)
+        if end == -1:
+            end = strsize
+        name = strtab[n_strx:end].decode("ascii", "replace")
+        ntype = n_type & 0x0E
+        if ntype == 0x00:  # N_UNDF
+            undef_total += 1
+        elif ntype == 0x0E:  # N_SECT
+            defined_total += 1
+            if n_type & 0x01:  # N_EXT
+                defined_ext += 1
+            if name in ("_g_mod", "_g_nmod", "_dm_cheats_keys"):
+                defined_syms[name] = (n_value, n_type, n_sect)
+            if "ShaderCacheHelper" in name or "executeIfReady" in name:
+                leaked.add(name)
+
+    log(
+        f"Mach-O LC_SYMTAB: nsyms={nsyms} defined_N_SECT={defined_total} "
+        f"defined_N_EXT={defined_ext} undef={undef_total} leaked_helper={len(leaked)}"
+    )
+    for l in sorted(leaked)[:8]:
+        log(f"  note: helper symbol still in LC_SYMTAB: {l}")
+    if not leaked:
+        log("Symbol check PASS: ShaderCacheHelper / executeIfReady completely removed from LC_SYMTAB.")
+
+    if strip_mode != "dylib_compat":
+        log(f"strip_mode={strip_mode}: skipping dylib ABI assertions.")
+        return
+
+    # 1. Hard-assert _g_mod, _g_nmod, _dm_cheats_keys exist as defined N_SECT symbols in LC_SYMTAB
+    missing = [s for s in ("_g_mod", "_g_nmod", "_dm_cheats_keys") if s not in defined_syms]
+    if missing:
+        raise RuntimeError(f"FAIL: required dylib symbol(s) missing from DmIOS LC_SYMTAB: {missing}")
+
+    def vm_in_segment(addr: int, need_prot: int) -> str:
+        for _, segname, vmaddr, vmsize, _, _, initprot in segments:
+            if vmaddr <= addr < vmaddr + vmsize and (initprot & need_prot) == need_prot:
+                return segname
+        return ""
+
+    t_addr, t_size, _, _, _ = text_sect
+    for sym in ("_g_mod", "_g_nmod"):
+        val, n_type, n_sect = defined_syms[sym]
+        seg = vm_in_segment(val, 1)  # VM_PROT_READ
+        if not seg:
+            raise RuntimeError(f"FAIL: {sym} at {val:#x} is not inside a readable Mach-O segment")
+        log(f"  ABI symbol OK: {sym} = {val:#x} (seg={seg}, n_type={n_type:#x}, n_sect={n_sect})")
+
+    ck_val, ck_type, ck_sect = defined_syms["_dm_cheats_keys"]
+    if not (t_addr <= ck_val and ck_val + 4 <= t_addr + t_size):
+        raise RuntimeError(
+            f"FAIL: _dm_cheats_keys at {ck_val:#x} is outside __TEXT,__text [{t_addr:#x}, {t_addr + t_size:#x})"
+        )
+    log(f"  ABI symbol OK: _dm_cheats_keys = {ck_val:#x} (inside __TEXT,__text, n_type={ck_type:#x})")
+
+    # 2. Hard-assert __DATA,swforce exists, is writable, and contains all 6 nn::hid::GetNpadState(s) hooks
+    if not swforce_sect:
+        raise RuntimeError("FAIL: __DATA,swforce section missing (required by BotWCombatRush.dylib)")
+    sw_addr, sw_size, sw_fileoff, sw_prot, sw_seg_idx = swforce_sect
+    if (sw_prot & 2) == 0:
+        raise RuntimeError(f"FAIL: __DATA,swforce is not writable (initprot={sw_prot:#x})")
+    if sw_size == 0 or (sw_size % 32) != 0 or (sw_size // 32) > 4096:
+        raise RuntimeError(f"FAIL: __DATA,swforce size invalid: {sw_size} bytes")
+
+    # Determine chained fixup pointer format for __DATA so we can decode on-disk pointers accurately
+    ptr_format = None
+    if chained_fixups_off is not None:
+        _, starts_off = struct.unpack_from("<II", data, chained_fixups_off)
+        starts_base = chained_fixups_off + starts_off
+        seg_count = struct.unpack_from("<I", data, starts_base)[0]
+        if sw_seg_idx < seg_count:
+            seg_info_rel = struct.unpack_from("<I", data, starts_base + 4 + sw_seg_idx * 4)[0]
+            if seg_info_rel != 0:
+                _, _, ptr_format = struct.unpack_from("<IHH", data, starts_base + seg_info_rel)
+
+    text_vmaddr = text_seg[2]
+
+    def decode_rebase(raw_val: int) -> int:
+        if ptr_format is None:
+            return raw_val
+        if ptr_format == 6:  # DYLD_CHAINED_PTR_64_OFFSET
+            if (raw_val >> 63) != 0:
+                return 0
+            return text_vmaddr + (raw_val & 0xFFFFFFFFF)
+        if ptr_format == 2:  # DYLD_CHAINED_PTR_64
+            if (raw_val >> 63) != 0:
+                return 0
+            return (raw_val & 0xFFFFFFFFF) | (((raw_val >> 36) & 0xFF) << 56)
+        if ptr_format in (1, 7, 12):  # ARM64E variants
+            auth = (raw_val >> 63) & 1
+            bind = (raw_val >> 62) & 1
+            if bind:
+                return 0
+            if auth:
+                return text_vmaddr + (raw_val & 0xFFFFFFFF)
+            target = raw_val & 0x7FFFFFFFFFF
+            return target if ptr_format == 1 else text_vmaddr + target
+        return raw_val
+
+    c_addr, c_size, c_fileoff, _, _ = cstr_sect
+    cstr_blob = data[c_fileoff : c_fileoff + c_size]
+    found_npad = {}
+    n_entries = sw_size // 32
+    for i in range(n_entries):
+        raw_name, raw_fn = struct.unpack_from("<QQ", data, sw_fileoff + i * 32)
+        name_vm = decode_rebase(raw_name)
+        fn_vm = decode_rebase(raw_fn)
+        if not (c_addr <= name_vm < c_addr + c_size):
+            continue
+        rel = name_vm - c_addr
+        nul = cstr_blob.find(b"\x00", rel)
+        if nul == -1:
+            continue
+        s = cstr_blob[rel:nul]
+        if s in REQUIRED_NPAD_SWFORCE_NAMES:
+            if not (t_addr <= fn_vm and fn_vm + 4 <= t_addr + t_size):
+                raise RuntimeError(f"FAIL: swforce entry {s.decode()} fn {fn_vm:#x} outside __TEXT,__text")
+            if s in found_npad:
+                raise RuntimeError(f"FAIL: duplicate swforce entry {s.decode()}")
+            found_npad[s] = fn_vm
+
+    missing_npad = [n.decode() for n in REQUIRED_NPAD_SWFORCE_NAMES if n not in found_npad]
+    if missing_npad:
+        raise RuntimeError(
+            f"FAIL: missing {len(missing_npad)}/6 required __DATA,swforce Npad hook(s) "
+            f"(ptr_format={ptr_format}, total_entries={n_entries}): {missing_npad}"
+        )
+    log(
+        f"ABI check PASS: _g_mod / _g_nmod / _dm_cheats_keys in LC_SYMTAB + "
+        f"all 6/6 GetNpadState(s) entries verified in writable __DATA,swforce ({n_entries} entries, ptr_format={ptr_format})."
+    )
+
+
 def postprocess_and_verify_ipa(src_ipa: Path, dst_ipa: Path, work_dir: Path, strip_mode: str):
-    """Localize launcher.json + env.txt + zh-Hans.lproj/InfoPlist.strings and verify stripped symbols."""
+    """Localize launcher.json + env.txt + zh-Hans.lproj/InfoPlist.strings and verify stripped symbols & mod ABI."""
     exe_tmp = work_dir / "DmIOS_check"
     with zipfile.ZipFile(src_ipa, "r") as zin:
         names = zin.namelist()
@@ -174,28 +380,8 @@ def postprocess_and_verify_ipa(src_ipa: Path, dst_ipa: Path, work_dir: Path, str
         )
         exe_tmp.write_bytes(zin.read("Payload/DmIOS.app/DmIOS"))
 
-    # Verify symbol stripping using nm
-    nm_out = subprocess.run(["nm", "-gU", str(exe_tmp)], text=True, capture_output=True).stdout
-    nm_all = subprocess.run(["nm", str(exe_tmp)], text=True, capture_output=True).stdout
-    leaked = sorted({l.split()[-1] for l in nm_all.splitlines()
-                     if "ShaderCacheHelper" in l or "executeIfReady" in l})
-    log(f"Symbol table: global={len(nm_out.splitlines())} total={len(nm_all.splitlines())} leaked_names={len(leaked)}")
-    for l in leaked[:8]:
-        log(f"  note: symbol still in table: {l}")
-    missing = []
-    if strip_mode == "dylib_compat":
-        for sym in ("_g_mod", "_g_nmod", "_dm_cheats_keys"):
-            if sym not in nm_out and sym not in nm_all:
-                missing.append(sym)
-        if missing:
-            log(f"WARN: exported dylib symbol(s) not visible in nm: {missing}")
-        else:
-            log("Symbol check PASS: _g_mod / _g_nmod / _dm_cheats_keys present.")
-    if leaked:
-        log("Note: helper names remain in the stripped symbol table (Swift globals); "
-            "they are not exported (-exported_symbols_list) and the app does not reference them by name.")
-    else:
-        log("Symbol check PASS: helper symbols gone from the symbol table.")
+    # Verify Mach-O symbol table & dylib host ABI (hard-fails in dylib_compat mode if broken)
+    verify_macho_dylib_abi(exe_tmp, strip_mode=strip_mode)
     exe_tmp.unlink(missing_ok=True)
 
     # Rewrite IPA with localized launcher.json, DM_GAME_MENU_TEXT, and InfoPlist.strings
@@ -332,6 +518,7 @@ def main():
         "AOC": "",
         "DM_COPY_ROMFS": "NO",
         "DM_SLIM_SHELL": "YES",
+        "DM_STRIP_MODE": strip_mode,
         "DM_PSO_GPUS": "none",
         "DM_PSO_HOST": "none",
         "DM_DISPLAY_NAME": display_name,
