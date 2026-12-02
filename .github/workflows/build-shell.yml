@@ -70,13 +70,35 @@ jobs:
           git -C "$RUNNER_TEMP/nxnative" checkout "${{ inputs.nxnative_commit }}"
           git -C "$RUNNER_TEMP/nxnative" log -n 1 --oneline
 
-      - name: Verify Swift overlay compilation (dry-run)
+      - name: Verify Swift & NVN C/ObjC overlay compilation (dry-run)
         if: ${{ inputs.verify_only }}
         run: |
           SHADER_K1="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
           SHADER_K2="5555555555555555555555555555555555555555555555555555555555555555" \
           python3 ios_overlay/patch_upstream.py "$RUNNER_TEMP/nxnative" "${{ inputs.strip_mode }}"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p "$RUNNER_TEMP/verify_gen"
+          python3 "$RUNNER_TEMP/nxnative/dm/games/game.py" header 01007EF00011E000 "$RUNNER_TEMP/verify_gen/game_profile.h"
+          xcrun clang -fsyntax-only \
+            -isysroot "$SDK" \
+            -target arm64-apple-ios26.0 \
+            -std=gnu11 -mcpu=apple-m1 -Wall -Wno-unused-function \
+            -I"$RUNNER_TEMP/verify_gen" \
+            -I"$RUNNER_TEMP/nxnative/dm/host" \
+            -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn" \
+            -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn/include" \
+            "$RUNNER_TEMP/nxnative/dm/gfx/nvn/hle_nvn.c"
+          echo "hle_nvn.c syntax check PASSED on Xcode 27.2 iOS SDK!"
+          xcrun clang -fsyntax-only \
+            -isysroot "$SDK" \
+            -target arm64-apple-ios26.0 \
+            -std=gnu11 -mcpu=apple-m1 -fobjc-arc -Wall -Wno-unused-function \
+            -I"$RUNNER_TEMP/verify_gen" \
+            -I"$RUNNER_TEMP/nxnative/dm/host" \
+            -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn" \
+            -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn/include" \
+            "$RUNNER_TEMP/nxnative/dm/gfx/nvn/nvn_mtl.m"
+          echo "nvn_mtl.m syntax check PASSED on Xcode 27.2 iOS SDK!"
           xcrun swiftc -typecheck \
             -sdk "$SDK" \
             -target arm64-apple-ios26.0 \
@@ -86,7 +108,7 @@ jobs:
             -I "$RUNNER_TEMP/nxnative/dm/host" \
             -I "$RUNNER_TEMP/nxnative/dm/gfx/nvn" \
             "$RUNNER_TEMP/nxnative/dm/ios/Sources"/*.swift
-          echo "Swift typecheck PASSED on Xcode 27.2!"
+          echo "Swift + NVN C/ObjC typecheck PASSED on Xcode 27.2!"
 
       - name: Ensure xcodegen is available
         if: ${{ !inputs.verify_only }}
