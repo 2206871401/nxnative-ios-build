@@ -124,8 +124,10 @@ jobs:
         if: ${{ !inputs.verify_only }}
         env:
           BOTW_AES_KEY: ${{ secrets.BOTW_AES_KEY }}
-          SHADER_K1: ${{ inputs.shader_k1 != '' && inputs.shader_k1 || secrets.SHADER_K1 }}
-          SHADER_K2: ${{ inputs.shader_k2 != '' && inputs.shader_k2 || secrets.SHADER_K2 }}
+          INPUT_K1: ${{ inputs.shader_k1 }}
+          INPUT_K2: ${{ inputs.shader_k2 }}
+          SECRET_K1: ${{ secrets.SHADER_K1 }}
+          SECRET_K2: ${{ secrets.SHADER_K2 }}
           STRIP_MODE: ${{ inputs.strip_mode }}
           NXNATIVE_DIR: ${{ runner.temp }}/nxnative
           INPUT_ENC: ${{ runner.temp }}/dl/botw_shell_input.enc
@@ -133,6 +135,8 @@ jobs:
           OUTPUT_ENC: ${{ runner.temp }}/out/BotW_SlimShell_CN.ipa.enc
           BUNDLE_ID_OVERRIDE: ${{ inputs.bundle_id }}
         run: |
+          export SHADER_K1="${INPUT_K1:-$SECRET_K1}"
+          export SHADER_K2="${INPUT_K2:-$SECRET_K2}"
           if [ -z "$BOTW_AES_KEY" ]; then
             echo "::error::BOTW_AES_KEY Secret 未设置！"
             exit 1
