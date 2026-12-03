@@ -28,35 +28,39 @@ int main(void) {
     FRVec3 p0 = {0,0,0}, fwd = {0,0,1};
     FRBeamUpdatePlayerContext(&b, 100*MS, 1, 1, FR_BUTTON_R, true, true, p0, fwd);
     FRBeamUpdatePlayerContext(&b, 200*MS, 2, 1, 0, true, true, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x1000u, (FRVec3){0,1.2f,1.5f}, false, 210*MS) == FR_BEAM_CALC_STARTED);
-    assert(b.active);
+    assert(FRBeamOnCalc(&b, 0x1000u, (FRVec3){0,1.2f,1.5f}, false, false, 210*MS) == FR_BEAM_CALC_STARTED);
+    assert(b.active && !b.confirmed);
     FRBeamUpdatePlayerContext(&b, 220*MS, 3, 1, 0, true, true, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x1000u, (FRVec3){0,1.2f,25.0f}, false, 230*MS) == FR_BEAM_CALC_UPDATED);
+    assert(FRBeamOnCalc(&b, 0x1000u, (FRVec3){0,1.2f,25.0f}, false, false, 230*MS) == FR_BEAM_CALC_UPDATED);
     assert(b.confirmed);
+    /* Another unnamed actor nearby must NOT hijack an already-confirmed beam */
+    assert(FRBeamOnCalc(&b, 0x1999u, (FRVec3){0,1.2f,1.0f}, false, false, 235*MS) == FR_BEAM_CALC_IGNORED);
+    assert(b.beamId == 0x1000u);
     FRBeamAction act = FRBeamStepPlayer(&b, 240*MS, true, 0, true, false);
     assert(act.kind == FR_BEAM_ACT_CHASE_WARP && act.consumeL);
     assert(nearf(act.destination.z, 25.0f - 1.35f, 0.05f));
     assert(!b.active && b.ignoreBeamId == 0x1000u);
     /* Same beam continues ticking & later gets killed -> must be ignored! */
     FRBeamUpdatePlayerContext(&b, 260*MS, 4, 1, 0, true, true, act.destination, fwd);
-    assert(FRBeamOnCalc(&b, 0x1000u, (FRVec3){0,1.2f,45.0f}, true, 265*MS) == FR_BEAM_CALC_IGNORED);
+    assert(FRBeamOnCalc(&b, 0x1000u, (FRVec3){0,1.2f,45.0f}, true, false, 265*MS) == FR_BEAM_CALC_IGNORED);
     act = FRBeamStepPlayer(&b, 280*MS, true, 0, false, false);
     assert(act.kind == FR_BEAM_ACT_NONE);
     /* After 2 ticks without ticking, ignore slot clears so reused heap pointer works next shot */
     FRBeamUpdatePlayerContext(&b, 300*MS, 5, 1, 0, true, true, p0, fwd);
     FRBeamUpdatePlayerContext(&b, 320*MS, 6, 1, FR_BUTTON_R, true, true, p0, fwd);
     assert(b.ignoreBeamId == 0);
-    assert(FRBeamOnCalc(&b, 0x1000u, (FRVec3){0,1.2f,1.5f}, false, 330*MS) == FR_BEAM_CALC_STARTED);
-    puts("PASS: mid-flight chase-warp consumes beam, preserves retreat anchor, and allows heap address reuse");
+    assert(FRBeamOnCalc(&b, 0x1000u, (FRVec3){0,1.2f,1.5f}, false, true, 330*MS) == FR_BEAM_CALC_STARTED);
+    assert(b.confirmed && b.exactBeam);
+    puts("PASS: mid-flight chase-warp consumes beam, resists hijacking, and allows heap reuse");
 
     /* 3. Scheme C (B): Beam hits wall/enemy (kill bit + (0,0,0) reset guard) -> auto anchor at safe landing spot */
     memset(&b, 0, sizeof b);
     FRBeamUpdatePlayerContext(&b, 100*MS, 1, 1, FR_BUTTON_R, true, true, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x2000u, (FRVec3){0,1.2f,2.0f}, false, 150*MS) == FR_BEAM_CALC_STARTED);
+    assert(FRBeamOnCalc(&b, 0x2000u, (FRVec3){0,1.2f,2.0f}, false, false, 150*MS) == FR_BEAM_CALC_STARTED);
     FRBeamUpdatePlayerContext(&b, 170*MS, 2, 1, 0, true, true, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x2000u, (FRVec3){0,1.2f,95.0f}, false, 180*MS) == FR_BEAM_CALC_UPDATED);
+    assert(FRBeamOnCalc(&b, 0x2000u, (FRVec3){0,1.2f,95.0f}, false, false, 180*MS) == FR_BEAM_CALC_UPDATED);
     /* Kill frame resets position to (0,0,0) -> guard keeps 95.0f! */
-    assert(FRBeamOnCalc(&b, 0x2000u, (FRVec3){0,0,0}, true, 195*MS) == FR_BEAM_CALC_ENDED);
+    assert(FRBeamOnCalc(&b, 0x2000u, (FRVec3){0,0,0}, true, false, 195*MS) == FR_BEAM_CALC_ENDED);
     FRBeamUpdatePlayerContext(&b, 200*MS, 3, 1, 0, true, true, p0, fwd);
     act = FRBeamStepPlayer(&b, 200*MS, true, 0, false, false);
     assert(act.kind == FR_BEAM_ACT_SET_ANCHOR && !act.consumeL);
@@ -66,10 +70,10 @@ int main(void) {
     /* 4. Stall detection (hits wall without immediate kill bit) + vanish detection (destroyed without calc) */
     memset(&b, 0, sizeof b);
     FRBeamUpdatePlayerContext(&b, 100*MS, 1, 1, FR_BUTTON_R, true, true, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x3000u, (FRVec3){0,1.2f,1.0f}, false, 120*MS) == FR_BEAM_CALC_STARTED);
-    assert(FRBeamOnCalc(&b, 0x3000u, (FRVec3){0,1.2f,30.0f}, false, 140*MS) == FR_BEAM_CALC_UPDATED);
-    assert(FRBeamOnCalc(&b, 0x3000u, (FRVec3){0,1.2f,30.01f}, false, 160*MS) == FR_BEAM_CALC_UPDATED);
-    assert(FRBeamOnCalc(&b, 0x3000u, (FRVec3){0,1.2f,30.01f}, false, 180*MS) == FR_BEAM_CALC_ENDED);
+    assert(FRBeamOnCalc(&b, 0x3000u, (FRVec3){0,1.2f,1.0f}, false, false, 120*MS) == FR_BEAM_CALC_STARTED);
+    assert(FRBeamOnCalc(&b, 0x3000u, (FRVec3){0,1.2f,30.0f}, false, false, 140*MS) == FR_BEAM_CALC_UPDATED);
+    assert(FRBeamOnCalc(&b, 0x3000u, (FRVec3){0,1.2f,30.01f}, false, false, 160*MS) == FR_BEAM_CALC_UPDATED);
+    assert(FRBeamOnCalc(&b, 0x3000u, (FRVec3){0,1.2f,30.01f}, false, false, 180*MS) == FR_BEAM_CALC_ENDED);
     FRBeamUpdatePlayerContext(&b, 190*MS, 2, 1, 0, true, true, p0, fwd);
     act = FRBeamStepPlayer(&b, 190*MS, true, 0, false, false);
     assert(act.kind == FR_BEAM_ACT_SET_ANCHOR && nearf(act.destination.z, 30.01f - 1.35f, 0.05f));
@@ -77,8 +81,8 @@ int main(void) {
     /* Vanish without kill/stall */
     memset(&b, 0, sizeof b);
     FRBeamUpdatePlayerContext(&b, 100*MS, 1, 1, FR_BUTTON_R, true, true, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x4000u, (FRVec3){0,1.2f,1.0f}, false, 120*MS) == FR_BEAM_CALC_STARTED);
-    assert(FRBeamOnCalc(&b, 0x4000u, (FRVec3){0,1.2f,60.0f}, false, 140*MS) == FR_BEAM_CALC_UPDATED);
+    assert(FRBeamOnCalc(&b, 0x4000u, (FRVec3){0,1.2f,1.0f}, false, false, 120*MS) == FR_BEAM_CALC_STARTED);
+    assert(FRBeamOnCalc(&b, 0x4000u, (FRVec3){0,1.2f,60.0f}, false, false, 140*MS) == FR_BEAM_CALC_UPDATED);
     FRBeamUpdatePlayerContext(&b, 160*MS, 2, 1, 0, true, true, p0, fwd);
     assert(FRBeamStepPlayer(&b, 160*MS, true, 0, false, false).kind == FR_BEAM_ACT_NONE);
     FRBeamUpdatePlayerContext(&b, 210*MS, 3, 1, 0, true, true, p0, fwd);
@@ -89,12 +93,12 @@ int main(void) {
     /* 5. Throw-recovery L buffer (tap L while blockReason==5, beam lands, then recovery ends -> ANCHOR_AND_WARP) */
     memset(&b, 0, sizeof b);
     FRBeamUpdatePlayerContext(&b, 100*MS, 1, 1, FR_BUTTON_R, true, true, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x5000u, (FRVec3){0,1.2f,1.5f}, false, 120*MS) == FR_BEAM_CALC_STARTED);
+    assert(FRBeamOnCalc(&b, 0x5000u, (FRVec3){0,1.2f,1.5f}, false, false, 120*MS) == FR_BEAM_CALC_STARTED);
     FRBeamUpdatePlayerContext(&b, 140*MS, 2, 1, FR_BUTTON_L, true, true, p0, fwd);
     act = FRBeamStepPlayer(&b, 140*MS, false, 5u, true, false);
     assert(act.kind == FR_BEAM_ACT_NONE && act.consumeL && b.bufferedL);
-    assert(FRBeamOnCalc(&b, 0x5000u, (FRVec3){0,1.2f,10.0f}, false, 150*MS) == FR_BEAM_CALC_UPDATED);
-    assert(FRBeamOnCalc(&b, 0x5000u, (FRVec3){0,1.2f,12.0f}, true, 160*MS) == FR_BEAM_CALC_ENDED);
+    assert(FRBeamOnCalc(&b, 0x5000u, (FRVec3){0,1.2f,10.0f}, false, false, 150*MS) == FR_BEAM_CALC_UPDATED);
+    assert(FRBeamOnCalc(&b, 0x5000u, (FRVec3){0,1.2f,12.0f}, true, false, 160*MS) == FR_BEAM_CALC_ENDED);
     /* Still in recovery on tick 3 -> holds buffered warp */
     FRBeamUpdatePlayerContext(&b, 170*MS, 3, 1, 0, true, true, p0, fwd);
     assert(FRBeamStepPlayer(&b, 170*MS, false, 5u, false, false).kind == FR_BEAM_ACT_NONE);
@@ -104,30 +108,41 @@ int main(void) {
     assert(act.kind == FR_BEAM_ACT_ANCHOR_AND_WARP && nearf(act.destination.z, 12.0f - 1.35f, 0.05f));
     puts("PASS: throw-recovery L buffer smoothly executes warp once recovery finishes");
 
-    /* 6. Enemy beam / unselected rune / stale R rejection */
+    /* 6. Enemy beam / held-weapon / unselected rune / stale R rejection */
     memset(&b, 0, sizeof b);
     /* No R pressed -> ignored */
     FRBeamUpdatePlayerContext(&b, 100*MS, 1, 1, 0, true, true, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x6000u, (FRVec3){0,1.2f,2.0f}, false, 120*MS) == FR_BEAM_CALC_IGNORED);
+    assert(FRBeamOnCalc(&b, 0x6000u, (FRVec3){0,1.2f,2.0f}, false, false, 120*MS) == FR_BEAM_CALC_IGNORED);
     /* Another rune selected -> ignored */
     FRBeamUpdatePlayerContext(&b, 200*MS, 2, 1, FR_BUTTON_R, true, false, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x6001u, (FRVec3){0,1.2f,2.0f}, false, 220*MS) == FR_BEAM_CALC_IGNORED);
+    assert(FRBeamOnCalc(&b, 0x6001u, (FRVec3){0,1.2f,2.0f}, false, false, 220*MS) == FR_BEAM_CALC_IGNORED);
     /* Distant Guardian beam (20m away) even right after R -> ignored */
     FRBeamUpdatePlayerContext(&b, 300*MS, 3, 1, FR_BUTTON_R, true, true, p0, fwd);
-    assert(FRBeamOnCalc(&b, 0x6002u, (FRVec3){0,1.2f,20.0f}, false, 320*MS) == FR_BEAM_CALC_IGNORED);
+    assert(FRBeamOnCalc(&b, 0x6002u, (FRVec3){0,1.2f,20.0f}, false, false, 320*MS) == FR_BEAM_CALC_IGNORED);
     /* Nearby enemy beam flying TOWARD Link -> rejected on inbound motion check */
-    assert(FRBeamOnCalc(&b, 0x6003u, (FRVec3){0,1.2f,5.0f}, false, 330*MS) == FR_BEAM_CALC_STARTED);
-    assert(FRBeamOnCalc(&b, 0x6003u, (FRVec3){0,1.2f,4.0f}, false, 345*MS) == FR_BEAM_CALC_REJECTED);
+    assert(FRBeamOnCalc(&b, 0x6003u, (FRVec3){0,1.2f,5.0f}, false, false, 330*MS) == FR_BEAM_CALC_STARTED);
+    assert(FRBeamOnCalc(&b, 0x6003u, (FRVec3){0,1.2f,4.0f}, false, false, 345*MS) == FR_BEAM_CALC_REJECTED);
     assert(!b.active);
     /* Beam spawned behind Link's back -> rejected immediately */
-    assert(FRBeamOnCalc(&b, 0x6004u, (FRVec3){0,1.2f,-3.0f}, false, 350*MS) == FR_BEAM_CALC_REJECTED);
+    assert(FRBeamOnCalc(&b, 0x6004u, (FRVec3){0,1.2f,-3.0f}, false, false, 350*MS) == FR_BEAM_CALC_REJECTED);
     assert(!b.active);
-    puts("PASS: enemy beams (no R, unselected rune, distant, inbound, behind back) are rejected");
+    /* Held weapon walking WITH Link (< 2.0m from current playerPos) -> never confirms or marks */
+    FRBeamUpdatePlayerContext(&b, 400*MS, 4, 1, FR_BUTTON_R, true, true, (FRVec3){0,0,0}, fwd);
+    assert(FRBeamOnCalc(&b, 0x6005u, (FRVec3){0,1.0f,0.6f}, false, false, 410*MS) == FR_BEAM_CALC_STARTED);
+    FRBeamUpdatePlayerContext(&b, 420*MS, 5, 1, FR_BUTTON_R, true, true, (FRVec3){0,0,1.5f}, fwd);
+    assert(FRBeamOnCalc(&b, 0x6005u, (FRVec3){0,1.0f,2.1f}, false, false, 430*MS) == FR_BEAM_CALC_UPDATED);
+    assert(!b.confirmed);
+    assert(FRBeamOnCalc(&b, 0x6005u, (FRVec3){0,1.0f,2.1f}, true, false, 440*MS) == FR_BEAM_CALC_ENDED);
+    act = FRBeamStepPlayer(&b, 450*MS, true, 0, false, false);
+    assert(act.kind == FR_BEAM_ACT_NONE);
+    puts("PASS: enemy beams and held weapons are cleanly rejected");
 
-    /* 7. Profile sanity */
-    assert(FR_PBEAM_ACTION_VTABLE_RVA == 0x1c8dc18u);
-    assert(FR_PBEAM_ACTION_ENTER_RVA == 0xa44330u);
-    assert(FR_PBEAM_VT_ENTER_SLOT == 12u && FR_PBEAM_VT_LEAVE_SLOT == 14u && FR_PBEAM_VT_CALC_SLOT == 20u);
-    puts("PASS: SwordBeamProfile PlayerBeam ActionBase constants verified");
+    /* 7. Profile table sanity */
+    assert(FR_PROF_TABLE_RVA == 0x1da3f88u);
+    assert(FR_PROF_TABLE_END_RVA - FR_PROF_TABLE_RVA == FR_PROF_TABLE_COUNT * FR_PROF_ENTRY_SIZE);
+    assert(FR_PROF_TABLE_RVA + FR_PROF_ANCHOR_INDEX * FR_PROF_ENTRY_SIZE == 0x1da45c8u);
+    assert(FR_PROF_ANCHOR_CREATE_RVA == 0x796230u);
+    assert(FR_ACTOR_VT_CALC_SLOT == 69u);
+    puts("PASS: SwordBeamProfile table and LiveActor constants verified");
     return 0;
 }

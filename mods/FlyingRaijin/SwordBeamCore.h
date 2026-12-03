@@ -21,6 +21,7 @@
 #define FR_BEAM_STOP_DIST       0.05f
 #define FR_BEAM_MIN_TRAVEL_STOP 0.40f
 #define FR_BEAM_CONFIRM_TRAVEL  0.35f
+#define FR_BEAM_MIN_PLAYER_SEP  2.0f   /* unnamed candidates must fly away from Link */
 #define FR_BEAM_KILL_JUMP_MAX   10.0f  /* ignore (0,0,0) reset on kill frame */
 #define FR_BEAM_VANISH_TICKS    2u
 #define FR_BEAM_VANISH_NS       UINT64_C(60000000)   /* 60ms */
@@ -54,7 +55,7 @@ typedef struct {
     FRVec3 playerPos, playerFwd;
 
     /* Active beam tracking (value-only snapshot). */
-    bool active, confirmed, consumed, ended;
+    bool active, confirmed, exactBeam, consumed, ended;
     uintptr_t beamId, ignoreBeamId;
     uint64_t beamSession, spawnNs, lastSeenNs, lastTickSeq, ignoreLastTickSeq;
     FRVec3 launchPlayerPos, firstBeamPos, prevBeamPos, lastBeamPos, endSafePos;
@@ -94,7 +95,7 @@ static inline FRVec3 FRBeamSafePoint(FRVec3 launchPos, FRVec3 prevPos,
 }
 
 static inline void FRBeamResetActive(FRBeamState *b) {
-    b->active=b->confirmed=b->consumed=b->ended=false;
+    b->active=b->confirmed=b->exactBeam=b->consumed=b->ended=false;
     b->beamId=0;b->maxTravel=0.0f;b->stallFrames=0;
     b->bufferedL=false;b->bufferedLNs=0;
 }
@@ -127,13 +128,14 @@ static inline void FRBeamUpdatePlayerContext(FRBeamState *b, uint64_t now,
 
 static inline FRBeamCalcEvent FRBeamOnCalc(FRBeamState *b, uintptr_t beamId,
                                            FRVec3 beamPos, bool killed,
-                                           uint64_t now) {
+                                           bool exactBeam, uint64_t now) {
     if(!beamId || !FRFinite(beamPos))return FR_BEAM_CALC_IGNORED;
     if(beamId==b->ignoreBeamId) {
         b->ignoreLastTickSeq=b->tickSeq;
         return FR_BEAM_CALC_IGNORED;
     }
     if(b->active && b->beamId==beamId) {
+        if(exactBeam) { b->exactBeam=true; b->confirmed=true; }
         b->lastSeenNs=now;
         b->lastTickSeq=b->tickSeq;
         if(killed) {
@@ -159,7 +161,9 @@ static inline FRBeamCalcEvent FRBeamOnCalc(FRBeamState *b, uintptr_t beamId,
         b->lastBeamPos=beamPos;
         if((float)tr > b->maxTravel) b->maxTravel=(float)tr;
 
-        /* Reject any non-player beam that spawns nearby but flies TOWARD Link. */
+        /* Reject any non-player beam that spawns nearby but flies TOWARD Link.
+         * Unnamed candidates must also move >= FR_BEAM_MIN_PLAYER_SEP away from
+         * Link's CURRENT position so held weapons are never confirmed. */
         if(!b->confirmed && tr >= (double)FR_BEAM_CONFIRM_TRAVEL) {
             double mx=(double)beamPos.x-b->firstBeamPos.x;
             double my=(double)beamPos.y-b->firstBeamPos.y;
@@ -173,10 +177,13 @@ static inline FRBeamCalcEvent FRBeamOnCalc(FRBeamState *b, uintptr_t beamId,
                 FRBeamResetActive(b);
                 return FR_BEAM_CALC_REJECTED;
             }
-            b->confirmed=true;
+            if(FRDistance2(beamPos, b->playerPos) >=
+               (double)FR_BEAM_MIN_PLAYER_SEP * FR_BEAM_MIN_PLAYER_SEP) {
+                b->confirmed=true;
+            }
         }
         /* Detect wall/enemy stop before kill bit flips. */
-        if(b->maxTravel >= FR_BEAM_MIN_TRAVEL_STOP &&
+        if(b->confirmed && b->maxTravel >= FR_BEAM_MIN_TRAVEL_STOP &&
            step2 < (double)FR_BEAM_STOP_DIST * FR_BEAM_STOP_DIST) {
             if(++b->stallFrames >= 2u) {
                 b->ended=true;
@@ -192,6 +199,14 @@ static inline FRBeamCalcEvent FRBeamOnCalc(FRBeamState *b, uintptr_t beamId,
         return FR_BEAM_CALC_UPDATED;
     }
 
+    /* Protect an already-confirmed flying beam from being hijacked by another
+     * actor; allow a new exact PlayerBeam to supersede an older one. */
+    if(b->active && b->beamId!=beamId) {
+        if(b->confirmed && !exactBeam) return FR_BEAM_CALC_IGNORED;
+        if(!b->confirmed && !exactBeam && b->maxTravel >= 0.20f)
+            return FR_BEAM_CALC_IGNORED;
+    }
+
     /* Candidate new beam: must be alive, player in active gameplay with
      * FlyingRaijin selected, R pressed/held recently, and spawned near Link. */
     if(killed || !b->contextOk || !b->runeSelected || b->session==0)
@@ -203,7 +218,7 @@ static inline FRBeamCalcEvent FRBeamOnCalc(FRBeamState *b, uintptr_t beamId,
     double d2=FRDistance2(beamPos, b->playerPos);
     if(d2 > (double)FR_BEAM_SPAWN_MAX_DIST * FR_BEAM_SPAWN_MAX_DIST)
         return FR_BEAM_CALC_IGNORED;
-    if(d2 > 1.5*1.5 && FRFinite(b->playerFwd)) {
+    if(!exactBeam && d2 > 1.5*1.5 && FRFinite(b->playerFwd)) {
         double fx=b->playerFwd.x, fz=b->playerFwd.z;
         double fn=sqrt(fx*fx+fz*fz);
         if(fn>0.01) {
@@ -218,7 +233,8 @@ static inline FRBeamCalcEvent FRBeamOnCalc(FRBeamState *b, uintptr_t beamId,
         }
     }
 
-    b->active=true;b->confirmed=false;b->consumed=false;b->ended=false;
+    b->active=true;b->exactBeam=exactBeam;b->confirmed=exactBeam;
+    b->consumed=false;b->ended=false;
     b->beamId=beamId;b->beamSession=b->session;
     b->spawnNs=now;b->lastSeenNs=now;b->lastTickSeq=b->tickSeq;
     b->launchPlayerPos=b->playerPos;
@@ -265,17 +281,18 @@ static inline FRBeamAction FRBeamStepPlayer(FRBeamState *b, uint64_t now,
     /* Case 1: Beam ended (impact/kill/vanish). */
     if(b->ended) {
         bool wasConsumed=b->consumed;
+        bool wasConfirmed=b->confirmed;
         FRVec3 land=b->endSafePos;
         /* If user tapped L during throw-recovery right before a short-range
          * beam landed, wait up to the remaining buffer window for recovery
          * (blockReason==5) to finish so the buffered warp executes cleanly. */
-        if(!wasConsumed && bufValid && !allowed && blockReason==5u &&
+        if(!wasConsumed && wasConfirmed && bufValid && !allowed && blockReason==5u &&
            b->runeSelected && !coreBusy) {
             return act;
         }
         bool wantWarp=bufValid && allowed && !coreBusy && b->runeSelected;
         FRBeamResetActive(b);
-        if(!wasConsumed && b->runeSelected && !coreBusy &&
+        if(!wasConsumed && wasConfirmed && b->runeSelected && !coreBusy &&
            FRInside(b->playerPos, land)) {
             act.destination=land;
             act.kind=wantWarp ? FR_BEAM_ACT_ANCHOR_AND_WARP : FR_BEAM_ACT_SET_ANCHOR;
@@ -287,7 +304,7 @@ static inline FRBeamAction FRBeamStepPlayer(FRBeamState *b, uint64_t now,
     /* Case 2: Beam is still flying -> fresh (or buffered) L chase-warps Link
      * straight to the beam's safe position and ignores this beam ID so its
      * later death will NOT overwrite Link's departure retreat anchor. */
-    if(!b->consumed && b->runeSelected && allowed && !coreBusy &&
+    if(!b->consumed && b->confirmed && b->runeSelected && allowed && !coreBusy &&
        (freshL || bufValid)) {
         FRVec3 dest=FRBeamSafePoint(b->launchPlayerPos, b->prevBeamPos,
                                     b->lastBeamPos, b->maxTravel>0.05f);
