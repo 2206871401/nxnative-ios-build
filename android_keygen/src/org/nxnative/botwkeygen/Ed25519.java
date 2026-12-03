@@ -179,6 +179,14 @@ public final class Ed25519 {
         return fromLe(a);
     }
 
+    public static byte[] sha256(byte[] data) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(data);
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 不可用", e);
+        }
+    }
+
     public static byte[] sha512(byte[] data) {
         try {
             return MessageDigest.getInstance("SHA-512").digest(data);

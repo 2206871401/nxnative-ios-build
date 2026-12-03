@@ -15,7 +15,7 @@ public final class KeyStore {
             throw new IllegalStateException("本安装包未内置私钥（构建时缺少 KEYGEN_PRIV_HEX）");
         }
         byte[] mask = Ed25519.unhex(maskHex);
-        byte[] ks = Ed25519.sha512(EmbeddedKey.SALT.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        byte[] ks = Ed25519.sha256(EmbeddedKey.SALT.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         if (mask.length != 32) {
             throw new IllegalStateException("掩码长度不是 32 字节");
         }
