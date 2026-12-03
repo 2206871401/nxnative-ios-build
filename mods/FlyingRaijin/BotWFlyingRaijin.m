@@ -80,10 +80,13 @@ static id frActiveObserver,frInactiveObserver;
 #include "BlueFlame.h"
 
 static uint8_t frU8(const void *p,size_t off) {return *((const uint8_t *)p+off);}
+static void (*frOriginalBeamEnter)(void *,void *);
 static void (*frOriginalBeamCalc)(void *);
+static void (*frOriginalBeamLeave)(void *);
 static _Atomic(bool) frBeamReady,frBeamActivePub;
-static _Atomic(unsigned) frBeamBadRVA,frBeamStatus;
-static _Atomic(unsigned) frBeamCalcs,frBeamSeen,frBeamRejected,frBeamChases,frBeamMarks;
+static _Atomic(unsigned) frBeamBadRVA,frBeamStatus,frBeamActorVt;
+static _Atomic(unsigned) frBeamEnters,frBeamCalcs,frBeamLeaves;
+static _Atomic(unsigned) frBeamSeen,frBeamRejected,frBeamChases,frBeamMarks;
 static _Atomic(float) frBeamPublishedPos[3];
 static os_unfair_lock frBeamLock=OS_UNFAIR_LOCK_INIT;
 static FRBeamState frBeam;
@@ -96,18 +99,22 @@ static void frNote(unsigned code) {
 static void frPublish(_Atomic(float) out[3],FRVec3 p) {
     atomic_store(out,p.x);atomic_store(out+1,p.y);atomic_store(out+2,p.z);
 }
-static void frBeamCalc(void *beam) {
-    if(frOriginalBeamCalc)frOriginalBeamCalc(beam);
+static void frBeamObserveAction(void *action,bool leaving) {
     if(!atomic_load_explicit(&frEnabled,memory_order_acquire))return;
-    atomic_fetch_add_explicit(&frBeamCalcs,1,memory_order_relaxed);
-    if(!frMapped((uintptr_t)beam,FR_BEAM_FLAGS_OFFSET+4u,VM_PROT_READ))return;
-    FRVec3 bpos={frFloat(beam,FR_BEAM_MTX_OFFSET+0x0cu),
-                 frFloat(beam,FR_BEAM_MTX_OFFSET+0x1cu),
-                 frFloat(beam,FR_BEAM_MTX_OFFSET+0x2cu)};
-    bool killed=(frU8(beam,FR_BEAM_FLAGS_OFFSET)&FR_BEAM_FLAG_KILLED)!=0;
+    if(!frMapped((uintptr_t)action,0x18,VM_PROT_READ))return;
+    void *beamActor=(void *)frPtr(action,8);
+    if(!beamActor || !frMapped((uintptr_t)beamActor,FR_BEAM_FLAGS_OFFSET+4u,VM_PROT_READ))return;
+    uintptr_t actorVt=frPtr(beamActor,0);
+    if(actorVt<frBase || actorVt>=frBase+FR_PBEAM_MAIN_IMG_SIZE)return;
+    atomic_store_explicit(&frBeamActorVt,(unsigned)(actorVt-frBase),memory_order_relaxed);
+    if(actorVt==frBase+FR_PLAYER_VTABLE)return; /* never track Link himself */
+    FRVec3 bpos={frFloat(beamActor,FR_BEAM_MTX_OFFSET+0x0cu),
+                 frFloat(beamActor,FR_BEAM_MTX_OFFSET+0x1cu),
+                 frFloat(beamActor,FR_BEAM_MTX_OFFSET+0x2cu)};
+    bool killed=leaving || ((frU8(beamActor,FR_BEAM_FLAGS_OFFSET)&FR_BEAM_FLAG_KILLED)!=0);
     uint64_t now=frNow();
     os_unfair_lock_lock(&frBeamLock);
-    FRBeamCalcEvent ev=FRBeamOnCalc(&frBeam,(uintptr_t)beam,bpos,killed,now);
+    FRBeamCalcEvent ev=FRBeamOnCalc(&frBeam,(uintptr_t)beamActor,bpos,killed,now);
     bool active=frBeam.active;
     FRVec3 pubPos=frBeam.lastBeamPos;
     os_unfair_lock_unlock(&frBeamLock);
@@ -116,37 +123,68 @@ static void frBeamCalc(void *beam) {
     atomic_store_explicit(&frBeamActivePub,active,memory_order_relaxed);
     if(active && FRFinite(pubPos))frPublish(frBeamPublishedPos,pubPos);
 }
-/* Optional Master Sword Beam linkage. Never blocks core FlyingRaijin install. */
+static void frBeamEnter(void *action,void *params) {
+    if(frOriginalBeamEnter)frOriginalBeamEnter(action,params);
+    atomic_fetch_add_explicit(&frBeamEnters,1,memory_order_relaxed);
+    frBeamObserveAction(action,false);
+}
+static void frBeamCalc(void *action) {
+    if(frOriginalBeamCalc)frOriginalBeamCalc(action);
+    atomic_fetch_add_explicit(&frBeamCalcs,1,memory_order_relaxed);
+    frBeamObserveAction(action,false);
+}
+static void frBeamLeave(void *action) {
+    atomic_fetch_add_explicit(&frBeamLeaves,1,memory_order_relaxed);
+    frBeamObserveAction(action,true);
+    if(frOriginalBeamLeave)frOriginalBeamLeave(action);
+}
+/* Optional Master Sword Beam linkage via PlayerBeam ActionBase vtable
+ * (0x1c8dc18). Never blocks core FlyingRaijin install. */
 static void frBindSwordBeam(uintptr_t base) {
     atomic_store(&frBeamReady,false);atomic_store(&frBeamBadRVA,0);
-    for(unsigned i=0;i<sizeof FR_BEAM_SIGNATURES/sizeof FR_BEAM_SIGNATURES[0];i++) {
-        const FRBeamSignature *s=FR_BEAM_SIGNATURES+i;
-        if(!frMapped(base+s->rva,s->length,VM_PROT_READ|VM_PROT_EXECUTE) ||
-           memcmp((void *)(base+s->rva),s->bytes,s->length)) {
-            atomic_store(&frBeamBadRVA,s->rva);atomic_store(&frBeamStatus,1);return;
-        }
+    if(!frMapped(base+FR_PBEAM_ACTION_CTOR_RVA,4,VM_PROT_READ|VM_PROT_EXECUTE) ||
+       !frMapped(base+FR_PBEAM_ACTION_ENTER_RVA,4,VM_PROT_READ|VM_PROT_EXECUTE)) {
+        atomic_store(&frBeamBadRVA,FR_PBEAM_ACTION_ENTER_RVA);
+        atomic_store(&frBeamStatus,1);return;
     }
-    if(!frMapped(base+FR_BEAM_PROFILE_ENTRY_RVA,0x20,VM_PROT_READ) ||
-       !frMapped(base+FR_BEAM_PROFILE_NAME_RVA,5,VM_PROT_READ) ||
-       memcmp((const void *)(base+FR_BEAM_PROFILE_NAME_RVA),"Beam",5) ||
-       frPtr((void *)(base+FR_BEAM_PROFILE_ENTRY_RVA),0)!=base+FR_BEAM_PROFILE_NAME_RVA ||
-       frPtr((void *)(base+FR_BEAM_PROFILE_ENTRY_RVA),0x10)!=base+FR_BEAM_ACTOR_CREATE_RVA) {
-        atomic_store(&frBeamBadRVA,FR_BEAM_PROFILE_ENTRY_RVA);
+    uintptr_t vt=base+FR_PBEAM_ACTION_VTABLE_RVA;
+    uintptr_t enterCell=vt+FR_PBEAM_VT_ENTER_SLOT*8u;
+    uintptr_t leaveCell=vt+FR_PBEAM_VT_LEAVE_SLOT*8u;
+    uintptr_t calcCell=vt+FR_PBEAM_VT_CALC_SLOT*8u;
+    if(!frMapped(vt,(FR_PBEAM_VT_CALC_SLOT+1u)*8u,VM_PROT_READ) ||
+       !frMapped(enterCell,8,VM_PROT_READ|VM_PROT_WRITE) ||
+       !frMapped(leaveCell,8,VM_PROT_READ|VM_PROT_WRITE) ||
+       !frMapped(calcCell,8,VM_PROT_READ|VM_PROT_WRITE)) {
+        atomic_store(&frBeamBadRVA,FR_PBEAM_ACTION_VTABLE_RVA);
         atomic_store(&frBeamStatus,2);return;
     }
-    uintptr_t vt=base+FR_BEAM_ACTOR_VTABLE_RVA;
-    uintptr_t calcCell=vt+FR_BEAM_VT_CALC_OFFSET;
-    if(!frMapped(vt,FR_BEAM_VT_CALC_OFFSET+8u,VM_PROT_READ) ||
-       !frMapped(calcCell,8,VM_PROT_READ|VM_PROT_WRITE) ||
-       frPtr((void *)vt,FR_BEAM_VT_DTOR_OFFSET)!=base+FR_BEAM_ACTOR_DTOR_RVA ||
-       frPtr((void *)vt,FR_BEAM_VT_INIT_OFFSET)!=base+FR_BEAM_ACTOR_INIT_RVA ||
-       frPtr((void *)vt,FR_BEAM_VT_CALC_OFFSET)!=base+FR_BEAM_ACTOR_CALC_RVA) {
-        atomic_store(&frBeamBadRVA,FR_BEAM_ACTOR_VTABLE_RVA);
+    uintptr_t enterFn=frPtr((void *)enterCell,0);
+    uintptr_t leaveFn=frPtr((void *)leaveCell,0);
+    uintptr_t calcFn=frPtr((void *)calcCell,0);
+    if(enterFn!=base+FR_PBEAM_ACTION_ENTER_RVA ||
+       leaveFn<base || leaveFn>=base+FR_PBEAM_MAIN_TEXT_SIZE ||
+       calcFn<base || calcFn>=base+FR_PBEAM_MAIN_TEXT_SIZE ||
+       !frMapped(leaveFn,4,VM_PROT_READ|VM_PROT_EXECUTE) ||
+       !frMapped(calcFn,4,VM_PROT_READ|VM_PROT_EXECUTE)) {
+        atomic_store(&frBeamBadRVA,FR_PBEAM_ACTION_VTABLE_RVA);
         atomic_store(&frBeamStatus,3);return;
     }
-    uintptr_t expected=base+FR_BEAM_ACTOR_CALC_RVA;
-    frOriginalBeamCalc=(void *)expected;
-    if(!atomic_compare_exchange_strong((_Atomic(uintptr_t) *)calcCell,&expected,(uintptr_t)frBeamCalc)) {
+    frOriginalBeamEnter=(void *)enterFn;
+    frOriginalBeamLeave=(void *)leaveFn;
+    frOriginalBeamCalc=(void *)calcFn;
+    uintptr_t expEnter=enterFn,expLeave=leaveFn,expCalc=calcFn;
+    if(!atomic_compare_exchange_strong((_Atomic(uintptr_t) *)enterCell,&expEnter,(uintptr_t)frBeamEnter)) {
+        atomic_store(&frBeamStatus,4);return;
+    }
+    if(!atomic_compare_exchange_strong((_Atomic(uintptr_t) *)leaveCell,&expLeave,(uintptr_t)frBeamLeave)) {
+        uintptr_t cur=(uintptr_t)frBeamEnter;
+        atomic_compare_exchange_strong((_Atomic(uintptr_t) *)enterCell,&cur,enterFn);
+        atomic_store(&frBeamStatus,4);return;
+    }
+    if(!atomic_compare_exchange_strong((_Atomic(uintptr_t) *)calcCell,&expCalc,(uintptr_t)frBeamCalc)) {
+        uintptr_t curL=(uintptr_t)frBeamLeave,curE=(uintptr_t)frBeamEnter;
+        atomic_compare_exchange_strong((_Atomic(uintptr_t) *)leaveCell,&curL,leaveFn);
+        atomic_compare_exchange_strong((_Atomic(uintptr_t) *)enterCell,&curE,enterFn);
         atomic_store(&frBeamStatus,4);return;
     }
     atomic_store(&frBeamStatus,5);
@@ -744,13 +782,15 @@ static void frReport(void) {
         atomic_load(&frBlueBadRVA),atomic_load(&frBlueAttempts),atomic_load(&frBlueEmits),
         atomic_load(&frBlueStarts),atomic_load(&frBlueStops),atomic_load(&frBlueStale),atomic_load(&frBlueKey));
     uint64_t selection=atomic_load(&frSelectionState);
-    frLog(@"selection_wanted=%u selection_pending=%u selection_busy=%u rune_reloads=%u rune_restores=%u rune_restore_failures=%u last_loaded_rune=%d beam_ready=%u beam_status=%u beam_bad_rva=0x%x beam_active=%u beam_calcs=%u beam_seen=%u beam_rejected=%u beam_chases=%u beam_marks=%u beam_pos=(%.2f,%.2f,%.2f)",
+    frLog(@"selection_wanted=%u selection_pending=%u selection_busy=%u rune_reloads=%u rune_restores=%u rune_restore_failures=%u last_loaded_rune=%d beam_ready=%u beam_status=%u beam_bad_rva=0x%x beam_actor_vt=0x%x beam_active=%u beam_enters=%u beam_calcs=%u beam_leaves=%u beam_seen=%u beam_rejected=%u beam_chases=%u beam_marks=%u beam_pos=(%.2f,%.2f,%.2f)",
         !!(selection&FR_SEL_WANT),!!(selection&FR_SEL_PENDING),!!(selection&FR_SEL_BUSY),
         atomic_load(&frRuneReloads),atomic_load(&frRuneRestores),atomic_load(&frRuneRestoreFailures),
         atomic_load(&frRuneLoaded),
         atomic_load(&frBeamReady),atomic_load(&frBeamStatus),atomic_load(&frBeamBadRVA),
-        atomic_load(&frBeamActivePub),atomic_load(&frBeamCalcs),atomic_load(&frBeamSeen),
-        atomic_load(&frBeamRejected),atomic_load(&frBeamChases),atomic_load(&frBeamMarks),
+        atomic_load(&frBeamActorVt),atomic_load(&frBeamActivePub),
+        atomic_load(&frBeamEnters),atomic_load(&frBeamCalcs),atomic_load(&frBeamLeaves),
+        atomic_load(&frBeamSeen),atomic_load(&frBeamRejected),
+        atomic_load(&frBeamChases),atomic_load(&frBeamMarks),
         atomic_load(frBeamPublishedPos),atomic_load(frBeamPublishedPos+1),atomic_load(frBeamPublishedPos+2));
 }
 __attribute__((constructor)) static void frLoad(void) {
@@ -764,9 +804,9 @@ __attribute__((constructor)) static void frLoad(void) {
             NSURL *documents=[[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
             NSURL *log=[documents URLByAppendingPathComponent:@"BotWFlyingRaijin.log"];
             frFile=fopen(log.path.fileSystemRepresentation,"a");
-            frLog(@"[BotWFlyingRaijin] sword-beam-linkage 0.7 loaded %@",NSDate.date);
+            frLog(@"[BotWFlyingRaijin] sword-beam-linkage 0.7.1 loaded %@",NSDate.date);
             frLog(@"New native rune ID 8 / 飞雷神; fresh L only when selected. Radius 200.0; TTL 60s. Allowed during traversal, melee attacks (PlayerAttack with clean Fall leave), flurry rush and bullet-time. Teleports use original queued warp and readback. No fabricated input, no _fill call, no slot 70 hook.");
-            frLog(@"Sword Beam linkage (Scheme C, vanilla full-heart R throw): hooks Beam vtable slot 69 (0x1c3cc28+0x228, RW data only). Mid-flight L chase-warps to beam (pullback <=1.35m + 0.30m Y) and marks departure as retreat anchor; beam impact/end places blue-flame anchor at safe landing point. beam_status: 0=unbound 1=sig-mismatch 2=profile-mismatch 3=vtable-mismatch 4=cas-retry 5=ready.");
+            frLog(@"Sword Beam linkage (Scheme C, vanilla full-heart R throw): hooks PlayerBeam ActionBase vtable 0x1c8dc18 slots 12/14/20 (enter_=0xa44330, leave_, calc; RW data only). Mid-flight L chase-warps to beam (pullback <=1.35m + 0.30m Y) and marks departure as retreat anchor; beam impact/leave places blue-flame anchor at safe landing point. beam_status: 0=unbound 1=code-unmapped 2=vtable-unwritable 3=slot-mismatch 4=cas-retry 5=ready.");
             frLog(@"events: 1=placed 2=queued 3=swap-confirmed 4=rune-list-appended 5=beam-anchor-placed 101=anchor-commit-failed 102=Fall-transition-failed 103=queue-rejected; 20+reason=cancel 30+reason=expiry. phase: 0=waiting 1=installing 2=installed 3=refused.");
             frLog(@"block: 0=allowed 1=background 2=rune-wheel-open 3=no-normal-AI 4=timing-gap 5=not-traversal-or-attack 8=foreign-warp. Close the rune wheel, release L and press again; first L stores coordinates, subsequent L requests return.");
             frLog(@"UI uses the existing Obj_Camera stock icon for ID8. Restored capture-part adapters; no FS hooks or custom texture. ui_rows should equal vanilla_rows+1. icon_status=3 means request issued, not GPU-rendered confirmation.");

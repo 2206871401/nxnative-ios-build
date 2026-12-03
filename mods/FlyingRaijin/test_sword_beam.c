@@ -125,8 +125,9 @@ int main(void) {
     puts("PASS: enemy beams (no R, unselected rune, distant, inbound, behind back) are rejected");
 
     /* 7. Profile sanity */
-    assert(sizeof FR_BEAM_SIGNATURES / sizeof FR_BEAM_SIGNATURES[0] == 4);
-    assert(FR_BEAM_SIGNATURES[2].rva == FR_BEAM_ACTOR_CALC_RVA);
-    puts("PASS: SwordBeamProfile constants verified");
+    assert(FR_PBEAM_ACTION_VTABLE_RVA == 0x1c8dc18u);
+    assert(FR_PBEAM_ACTION_ENTER_RVA == 0xa44330u);
+    assert(FR_PBEAM_VT_ENTER_SLOT == 12u && FR_PBEAM_VT_LEAVE_SLOT == 14u && FR_PBEAM_VT_CALC_SLOT == 20u);
+    puts("PASS: SwordBeamProfile PlayerBeam ActionBase constants verified");
     return 0;
 }

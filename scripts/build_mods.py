@@ -229,7 +229,7 @@ def main():
         MODS_DIR / "FlyingRaijin" / "BotWFlyingRaijin.m",
         fr_out,
         "@executable_path/Frameworks/BotWFlyingRaijin.dylib",
-        cur_ver="0.7.0",
+        cur_ver="0.7.1",
     )
 
     # 4. Run C unit tests
