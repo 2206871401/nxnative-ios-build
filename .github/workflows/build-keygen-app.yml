@@ -56,14 +56,17 @@ jobs:
         run: |
           set -euo pipefail
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          # 顶层语句只允许出现在名为 main.swift 的文件里（多文件编译时的规则）
+          mkdir -p /tmp/kgen
+          cp keygen_app/tests/TokenTests.swift /tmp/kgen/main.swift
           xcrun --sdk iphoneos swiftc \
             -target arm64-apple-ios16.0 -sdk "$SDK" -Onone \
             keygen_app/Sources/EmbeddedKey.swift \
             keygen_app/Sources/KeygenSigner.swift \
-            keygen_app/tests/TokenTests.swift \
-            -o /tmp/token_tests \
+            /tmp/kgen/main.swift \
+            -o /tmp/kgen/token_tests \
             -framework Foundation -framework CryptoKit
-          /tmp/token_tests
+          /tmp/kgen/token_tests
 
       - name: Build unsigned IPA
         if: ${{ inputs.verify_only != 'true' }}
