@@ -8,7 +8,7 @@
 #include <math.h>
 #include <string.h>
 
-#define FR_RADIUS 200.0f
+#define FR_RADIUS 150.0f
 #define FR_LIFETIME_NS UINT64_C(60000000000)
 #define FR_PENDING_NS UINT64_C(1000000000)
 #define FR_MAX_PENDING_TICKS 8u

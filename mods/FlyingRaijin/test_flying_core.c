@@ -26,34 +26,34 @@ int main(void) {
     input[0]=NAN;assert(!FRUprightTransform(output,input,(FRVec3){0,0,0}));
     puts("PASS: native warp matrix keeps horizontal facing, removes climb/glide tilt and rejects non-finite transforms");
     FRCore s=initial();place(&s);
-    FRResult r=FRUpdate(&s,frame(4,120,160,0,FR_BUTTON_L));
-    assert(r.command==FR_QUEUE_WARP); /* exact 200m sphere boundary */
+    FRResult r=FRUpdate(&s,frame(4,90,120,0,FR_BUTTON_L));
+    assert(r.command==FR_QUEUE_WARP); /* exact 150m sphere boundary */
     uint64_t ticket=r.ticket;
-    r=FRUpdate(&s,frame(5,120,160,0,FR_BUTTON_L));
+    r=FRUpdate(&s,frame(5,90,120,0,FR_BUTTON_L));
     assert(r.command==FR_NONE && s.pending && s.anchor.x==0);
     FRFrame f=frame(6,0,0,0,FR_BUTTON_L);f.syncConfirmed=true;
     f.syncTicket=ticket+1;r=FRUpdate(&s,f);assert(r.command==FR_NONE);
     f.now=7;f.syncTicket=ticket;f.position.x=1;
     r=FRUpdate(&s,f);assert(r.command==FR_NONE); /* wrong readback (>0.50m) */
     f.now=8;f.position.x=0;r=FRUpdate(&s,f);
-    assert(r.command==FR_SWAP_CONFIRMED && s.anchor.x==120 && s.anchor.y==160);
+    assert(r.command==FR_SWAP_CONFIRMED && s.anchor.x==90 && s.anchor.y==120);
     assert(s.created==8 && !s.pending);
     r=FRUpdate(&s,frame(9,0,0,0,FR_BUTTON_L));assert(r.command==FR_NONE);
     FRUpdate(&s,frame(10,0,0,0,0));
     r=FRUpdate(&s,frame(11,0,0,0,FR_BUTTON_L));
-    assert(r.command==FR_QUEUE_WARP && r.destination.x==120 && r.destination.y==160);
-    puts("PASS: exact 200m 3D radius, passive fresh edge, queue is not success, ticket/readback checks, bidirectional swap");
+    assert(r.command==FR_QUEUE_WARP && r.destination.x==90 && r.destination.y==120);
+    puts("PASS: exact 150m 3D radius, passive fresh edge, queue is not success, ticket/readback checks, bidirectional swap");
 
     s=initial();place(&s);
     r=FRUpdate(&s,frame(FR_LIFETIME_NS+1,0,0,0,0));assert(!r.anchorCleared);
     r=FRUpdate(&s,frame(FR_LIFETIME_NS+2,0,0,0,0));
     assert(r.anchorCleared && !s.hasAnchor && r.reason==FR_REASON_TIME);
     s=initial();place(&s);
-    r=FRUpdate(&s,frame(4,0,200.001f,0,FR_BUTTON_L));
+    r=FRUpdate(&s,frame(4,0,150.001f,0,FR_BUTTON_L));
     assert(r.anchorCleared && r.reason==FR_REASON_DISTANCE && r.command==FR_PLACE);
     assert(!s.hasAnchor);assert(FRAcknowledgePlacement(&s,r.ticket,4,true));
-    assert(s.anchor.y==200.001f);
-    puts("PASS: exact 60s lifetime and automatic 200m 3D distance expiry, followed by fresh local placement");
+    assert(s.anchor.y==150.001f);
+    puts("PASS: exact 60s lifetime and automatic 150m 3D distance expiry, followed by fresh local placement");
 
     s=initial();
     assert(!s.hasAnchor);

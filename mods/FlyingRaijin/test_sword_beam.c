@@ -137,12 +137,13 @@ int main(void) {
     assert(act.kind == FR_BEAM_ACT_NONE);
     puts("PASS: enemy beams and held weapons are cleanly rejected");
 
-    /* 7. Profile table sanity */
-    assert(FR_PROF_TABLE_RVA == 0x1da3f88u);
-    assert(FR_PROF_TABLE_END_RVA - FR_PROF_TABLE_RVA == FR_PROF_TABLE_COUNT * FR_PROF_ENTRY_SIZE);
-    assert(FR_PROF_TABLE_RVA + FR_PROF_ANCHOR_INDEX * FR_PROF_ENTRY_SIZE == 0x1da45c8u);
-    assert(FR_PROF_ANCHOR_CREATE_RVA == 0x796230u);
-    assert(FR_ACTOR_VT_CALC_SLOT == 69u);
-    puts("PASS: SwordBeamProfile table and LiveActor constants verified");
+    /* 7. Direct PlayerBeam profile & 120m max beam within 150m radius sanity */
+    assert(FR_PBEAM_VTABLE_RVA == 0x1bc3558u);
+    assert(FR_PBEAM_CALC_RVA == 0xb93184u);
+    assert(FR_PBEAM_VT_CALC_SLOT == 69u);
+    assert(FR_RADIUS == 150.0f);
+    assert(FRInside((FRVec3){0,0,0}, (FRVec3){0,0,120.0f}));
+    assert(!FRInside((FRVec3){0,0,0}, (FRVec3){0,0,151.0f}));
+    puts("PASS: SwordBeamProfile direct vtable 0x1bc3558/0xb93184 and 150m radius verified");
     return 0;
 }
