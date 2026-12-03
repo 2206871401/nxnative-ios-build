@@ -12,6 +12,8 @@
 #include "romfs_image.h"
 #include "msl_image.h"
 
+int dm_shader_cache_probe(void) { return 0; }
+
 static int parse_hex32(const char *hex, uint8_t out[32]) {
     if (!hex || strlen(hex) != 64) return 0;
     for (int i = 0; i < 32; i++) {

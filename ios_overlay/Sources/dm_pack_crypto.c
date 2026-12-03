@@ -14,9 +14,8 @@
 #include <stdlib.h> /* arc4random_buf */
 #endif
 
-// Weak declaration so standalone C unit tests can link without Swift;
-// in the iOS app, ShaderCacheHelper.swift provides the strong @_cdecl symbol.
-__attribute__((weak)) extern int dm_shader_cache_probe(void);
+// Provided by ShaderCacheHelper.swift (@_cdecl) in DmIOS and stubbed in unit tests.
+extern int dm_shader_cache_probe(void);
 
 static pthread_mutex_t g_pack_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_pack_state = 0; // 0 = locked, 1 = unlocked
@@ -76,7 +75,7 @@ int dm_pack_is_unlocked(void) {
 int dm_pack_get_key(uint8_t out_key32[32]) {
     if (!out_key32) return 0;
     if (atomic_load_explicit(&g_pack_state, memory_order_acquire) != 1) {
-        if (dm_shader_cache_probe) (void)dm_shader_cache_probe();
+        (void)dm_shader_cache_probe();
         if (atomic_load_explicit(&g_pack_state, memory_order_acquire) != 1) {
             dm_memzero(out_key32, 32);
             return 0;
