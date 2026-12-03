@@ -1,0 +1,86 @@
+name: Build BotW Keygen iOS (发授权码工具)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle ID（默认 org.nxnative.botwkeygen）"
+        required: false
+        default: "org.nxnative.botwkeygen"
+      app_version:
+        description: "版本号"
+        required: false
+        default: "1.0.0"
+      display_name:
+        description: "桌面显示名"
+        required: false
+        default: "BotW 授权码"
+      verify_only:
+        description: "只跑密钥自检、不打包（true/false）"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  build:
+    name: Build Keygen IPA
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Environment
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 --version
+
+      - name: Inject private key as XOR mask
+        env:
+          KEYGEN_PRIV_HEX: ${{ secrets.KEYGEN_PRIV_HEX }}
+        run: |
+          set -euo pipefail
+          python3 keygen_app/tools/inject_key.py
+          echo "--- EmbeddedKey.swift ---"
+          cat keygen_app/Sources/EmbeddedKey.swift
+
+      - name: Verify embedded key against keygen.py tokens
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos swiftc \
+            -target arm64-apple-ios16.0 -sdk "$SDK" -Onone \
+            keygen_app/Sources/EmbeddedKey.swift \
+            keygen_app/Sources/KeygenSigner.swift \
+            keygen_app/tests/TokenTests.swift \
+            -o /tmp/token_tests \
+            -framework Foundation -framework CryptoKit
+          /tmp/token_tests
+
+      - name: Build unsigned IPA
+        if: ${{ inputs.verify_only != 'true' }}
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          APP_VERSION: ${{ inputs.app_version }}
+          APP_DISPLAY_NAME: ${{ inputs.display_name }}
+        run: |
+          set -euo pipefail
+          chmod +x keygen_app/build_keygen_ipa.sh
+          bash keygen_app/build_keygen_ipa.sh
+
+      - name: Upload artifact
+        if: ${{ inputs.verify_only != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: BotW_Keygen_iOS
+          path: keygen_app/BotW_Keygen_iOS.ipa
+          if-no-files-found: error
+          retention-days: 30
