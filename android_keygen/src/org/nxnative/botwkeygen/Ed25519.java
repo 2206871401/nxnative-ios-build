@@ -26,7 +26,7 @@ public final class Ed25519 {
     private static final BigInteger SQRT_M1 =
             new BigInteger("19681161376707505956807079304988542015446066515923890162744021073123829784752");
 
-    private static final byte[] BASE_COMPRESSED = hex(
+    private static final byte[] BASE_COMPRESSED = unhex(
             "5866666666666666666666666666666666666666666666666666666666666666");
 
     private Ed25519() {
