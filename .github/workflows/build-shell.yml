@@ -31,6 +31,16 @@ on:
         required: false
         default: ""
         type: string
+      pack_k1:
+        description: "64位十六进制 PACK_K1（加密资源包密钥分片1，由 keygen.py --pack-key 生成；留空则读取 Secret PACK_K1）"
+        required: false
+        default: ""
+        type: string
+      pack_k2:
+        description: "64位十六进制 PACK_K2（加密资源包密钥分片2，由 keygen.py --pack-key 生成；留空则读取 Secret PACK_K2）"
+        required: false
+        default: ""
+        type: string
       delete_input_after_download:
         description: "云端读取完 botw_shell_input.enc 后自动删除临时 Release 附件"
         required: true
@@ -42,7 +52,7 @@ on:
         default: ""
         type: string
       verify_only:
-        description: "仅执行 Swift 语法与类型检查（不打包 IPA）"
+        description: "仅执行 Swift/C/ObjC 语法、类型检查与 DMENCFS1 加密单测（不打包 IPA）"
         required: false
         default: false
         type: boolean
@@ -70,35 +80,50 @@ jobs:
           git -C "$RUNNER_TEMP/nxnative" checkout "${{ inputs.nxnative_commit }}"
           git -C "$RUNNER_TEMP/nxnative" log -n 1 --oneline
 
-      - name: Verify Swift & NVN C/ObjC overlay compilation (dry-run)
+      - name: Verify Swift, DMENCFS1 crypto & NVN C/ObjC overlay compilation (dry-run)
         if: ${{ inputs.verify_only }}
         run: |
           SHADER_K1="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
           SHADER_K2="5555555555555555555555555555555555555555555555555555555555555555" \
+          PACK_K1="1111111111111111111111111111111111111111111111111111111111111111" \
+          PACK_K2="2222222222222222222222222222222222222222222222222222222222222222" \
           python3 ios_overlay/patch_upstream.py "$RUNNER_TEMP/nxnative" "${{ inputs.strip_mode }}"
+          python3 scripts/test_pack_crypto.py "$RUNNER_TEMP/nxnative"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           mkdir -p "$RUNNER_TEMP/verify_gen"
           python3 "$RUNNER_TEMP/nxnative/dm/games/game.py" header 01007EF00011E000 "$RUNNER_TEMP/verify_gen/game_profile.h"
-          xcrun clang -fsyntax-only \
-            -isysroot "$SDK" \
-            -target arm64-apple-ios26.0 \
-            -std=gnu11 -mcpu=apple-m1 -Wall -Wno-unused-function \
-            -I"$RUNNER_TEMP/verify_gen" \
-            -I"$RUNNER_TEMP/nxnative/dm/host" \
-            -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn" \
-            -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn/include" \
-            "$RUNNER_TEMP/nxnative/dm/gfx/nvn/hle_nvn.c"
-          echo "hle_nvn.c syntax check PASSED on Xcode 27.2 iOS SDK!"
-          xcrun clang -fsyntax-only \
-            -isysroot "$SDK" \
-            -target arm64-apple-ios26.0 \
-            -std=gnu11 -mcpu=apple-m1 -fobjc-arc -Wall -Wno-unused-function \
-            -I"$RUNNER_TEMP/verify_gen" \
-            -I"$RUNNER_TEMP/nxnative/dm/host" \
-            -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn" \
-            -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn/include" \
-            "$RUNNER_TEMP/nxnative/dm/gfx/nvn/nvn_mtl.m"
-          echo "nvn_mtl.m syntax check PASSED on Xcode 27.2 iOS SDK!"
+          for cf in \
+            "$RUNNER_TEMP/nxnative/dm/ios/Sources/dm_pack_crypto.c" \
+            "$RUNNER_TEMP/nxnative/dm/host/hle_fs.c" \
+            "$RUNNER_TEMP/nxnative/dm/host/hle_misc.c" \
+            "$RUNNER_TEMP/nxnative/dm/gfx/nvn/hle_nvn.c"; do
+            xcrun clang -fsyntax-only \
+              -isysroot "$SDK" \
+              -target arm64-apple-ios26.0 \
+              -std=gnu11 -mcpu=apple-m1 -Wall -Wno-unused-function \
+              -I"$RUNNER_TEMP/verify_gen" \
+              -I"$RUNNER_TEMP/nxnative/dm/host" \
+              -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn" \
+              -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn/include" \
+              "$cf"
+            echo "$(basename "$cf") syntax check PASSED on Xcode 27.2 iOS SDK!"
+          done
+          for mf in \
+            "$RUNNER_TEMP/nxnative/dm/gfx/nvn/nvn_mtl.m" \
+            "$RUNNER_TEMP/nxnative/dm/ios/Sources/main.m" \
+            "$RUNNER_TEMP/nxnative/dm/ios/Sources/front_ios.m"; do
+            xcrun clang -fsyntax-only \
+              -isysroot "$SDK" \
+              -target arm64-apple-ios26.0 \
+              -std=gnu11 -mcpu=apple-m1 -fobjc-arc -Wall -Wno-unused-function \
+              -I"$RUNNER_TEMP/verify_gen" \
+              -I"$RUNNER_TEMP/nxnative/dm/ios/Sources" \
+              -I"$RUNNER_TEMP/nxnative/dm/host" \
+              -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn" \
+              -I"$RUNNER_TEMP/nxnative/dm/gfx/nvn/include" \
+              "$mf"
+            echo "$(basename "$mf") syntax check PASSED on Xcode 27.2 iOS SDK!"
+          done
           xcrun swiftc -typecheck \
             -sdk "$SDK" \
             -target arm64-apple-ios26.0 \
@@ -108,7 +133,7 @@ jobs:
             -I "$RUNNER_TEMP/nxnative/dm/host" \
             -I "$RUNNER_TEMP/nxnative/dm/gfx/nvn" \
             "$RUNNER_TEMP/nxnative/dm/ios/Sources"/*.swift
-          echo "Swift + NVN C/ObjC typecheck PASSED on Xcode 27.2!"
+          echo "Swift + DMENCFS1 + NVN C/ObjC typecheck PASSED on Xcode 27.2!"
 
       - name: Ensure xcodegen is available
         if: ${{ !inputs.verify_only }}
@@ -150,6 +175,10 @@ jobs:
           INPUT_K2: ${{ inputs.shader_k2 }}
           SECRET_K1: ${{ secrets.SHADER_K1 }}
           SECRET_K2: ${{ secrets.SHADER_K2 }}
+          INPUT_PK1: ${{ inputs.pack_k1 }}
+          INPUT_PK2: ${{ inputs.pack_k2 }}
+          SECRET_PK1: ${{ secrets.PACK_K1 }}
+          SECRET_PK2: ${{ secrets.PACK_K2 }}
           STRIP_MODE: ${{ inputs.strip_mode }}
           NXNATIVE_DIR: ${{ runner.temp }}/nxnative
           INPUT_ENC: ${{ runner.temp }}/dl/botw_shell_input.enc
@@ -159,12 +188,18 @@ jobs:
         run: |
           export SHADER_K1="${INPUT_K1:-$SECRET_K1}"
           export SHADER_K2="${INPUT_K2:-$SECRET_K2}"
+          export PACK_K1="${INPUT_PK1:-$SECRET_PK1}"
+          export PACK_K2="${INPUT_PK2:-$SECRET_PK2}"
           if [ -z "$BOTW_AES_KEY" ]; then
             echo "::error::BOTW_AES_KEY Secret 未设置！"
             exit 1
           fi
           if [ -z "$SHADER_K1" ] || [ -z "$SHADER_K2" ]; then
             echo "::error::请先在本地运行 tools/keygen.py 生成 SHADER_K1 和 SHADER_K2，再填入触发参数或仓库 Secrets！"
+            exit 1
+          fi
+          if [ -z "$PACK_K1" ] || [ -z "$PACK_K2" ]; then
+            echo "::error::请先在本地运行 tools/keygen.py --pack-key 生成 PACK_K1 和 PACK_K2，再填入触发参数或仓库 Secrets！"
             exit 1
           fi
           python3 scripts/ci_build_shell_ipa.py

@@ -222,6 +222,7 @@ private struct LauncherView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showingBindSheet, onDismiss: {
             isAuthorized = ShaderCacheHelper.shared.isReady
+            resources.refreshStatus()
         }) {
             DeviceBindSheet(isBound: $isAuthorized)
         }
@@ -254,13 +255,13 @@ private struct LauncherView: View {
         }
         .onAppear {
             refreshCloudSaves()
-            resources.refreshStatus()
             isAuthorized = ShaderCacheHelper.shared.isReady
+            resources.refreshStatus()
             if let v = m.values["DM_ROTATION"] { dm_rotation_set(v) }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            resources.refreshStatus()
             isAuthorized = ShaderCacheHelper.shared.isReady
+            resources.refreshStatus()
         }
         .onChange(of: m.values["DM_ROTATION"]) { _, v in if let v { dm_rotation_set(v) } }
     }
@@ -308,15 +309,15 @@ private struct LauncherView: View {
                         .fill(resources.isComplete ? Color.green : Color.orange)
                         .frame(width: 7, height: 7)
                     Text(resources.isComplete
-                         ? (resources.hasPSO ? "资源完整 · 60帧管线已就绪" : "资源完整")
-                         : "缺少外部资源包")
+                         ? (resources.hasPSO ? "加密资源已就绪 · 60帧管线就绪" : "加密资源已就绪")
+                         : (resources.awaitingAuthUnlock ? "已检测到加密资源（绑定授权后解锁）" : "缺少配套加密资源包"))
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(resources.isComplete ? Color.secondary : Color.orange)
                     Spacer()
                 }
                 if !resources.missingItems.isEmpty {
                     ForEach(resources.missingItems, id: \.self) { item in
-                        Text("• 缺少：\(item)")
+                        Text("• \(item)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
   BotW 一键拆包脚本（无需重压缩 17GB RomFS，约 30 秒完成）：
   从你现有的 BotW_18PM_Upstream_60fps(_CN).ipa 中一次性生成两个文件：
@@ -43,9 +43,13 @@ Write-Host "      输出外部资源包 : $resPackZip" -ForegroundColor Gray
 Write-Host "      输出外壳输入包 : $shellInputEnc" -ForegroundColor Gray
 Write-Host ""
 
-$secKey = Read-Host "请输入你在 GitHub Secrets 里设置的 BOTW_AES_KEY 加密口令（输入时不显示）" -AsSecureString
-$bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secKey)
-try { $aesPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+$aesPass = $env:BOTW_AES_KEY
+if ([string]::IsNullOrWhiteSpace($aesPass)) {
+    $secKey = Read-Host "请输入你在 GitHub Secrets 里设置的 BOTW_AES_KEY 加密口令（输入时不显示）" -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secKey)
+    try { $aesPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+$aesPass = $aesPass.Trim()
 if ([string]::IsNullOrWhiteSpace($aesPass)) { throw "加密口令不能为空！" }
 
 $csharpCode = @'
@@ -494,7 +498,7 @@ public static class BotwShellSplitter
 
     public static void EncryptFile(string inFile, string outFile, string password)
     {
-        byte[] magic = Encoding.ASCII.GetBytes("NXE1");
+        byte[] magic = Encoding.ASCII.GetBytes("NXENC001");
         byte[] salt = new byte[16];
         byte[] iv = new byte[16];
         using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
@@ -503,7 +507,7 @@ public static class BotwShellSplitter
             rng.GetBytes(iv);
         }
         byte[] derived;
-        using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(Encoding.UTF8.GetBytes(password), salt, 100000, HashAlgorithmName.SHA256))
+        using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(Encoding.UTF8.GetBytes(password.Trim()), salt, 100000, HashAlgorithmName.SHA256))
         {
             derived = kdf.GetBytes(64);
         }
@@ -526,10 +530,10 @@ public static class BotwShellSplitter
             using (FileStream fsIn = new FileStream(inFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
             using (FileStream fsOut = new FileStream(outFile, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
             {
-                fsOut.Write(magic, 0, 4);
+                fsOut.Write(magic, 0, magic.Length);
                 fsOut.Write(salt, 0, 16);
                 fsOut.Write(iv, 0, 16);
-                hmac.TransformBlock(magic, 0, 4, null, 0);
+                hmac.TransformBlock(magic, 0, magic.Length, null, 0);
                 hmac.TransformBlock(salt, 0, 16, null, 0);
                 hmac.TransformBlock(iv, 0, 16, null, 0);
 
@@ -735,8 +739,20 @@ $resGB = [Math]::Round((Get-Item -LiteralPath $resPackZip).Length / 1GB, 2)
 $encMB = [Math]::Round((Get-Item -LiteralPath $shellInputEnc).Length / 1MB, 1)
 
 Write-Host ""
-Write-Host "全部完成！耗时 $([Math]::Round($sw.Elapsed.TotalSeconds, 1)) 秒。" -ForegroundColor Green
-Write-Host "1) 外部资源包（发给买家或在手机导入）: $resPackZip ($resGB GB)" -ForegroundColor Green
+Write-Host "拆包完成！耗时 $([Math]::Round($sw.Elapsed.TotalSeconds, 1)) 秒。" -ForegroundColor Green
+Write-Host "1) 外部明文资源包（母版留底）       : $resPackZip ($resGB GB)" -ForegroundColor Green
 Write-Host "2) 云端外壳编译输入包（仅 $encMB MB） : $shellInputEnc" -ForegroundColor Green
-Write-Host ""
-Write-Host "下一步：将 botw_shell_input.enc 上传到仓库 Release (标签名 shell-input-v1)，并触发 Build BotW Slim Shell IPA。" -ForegroundColor Cyan
+
+$encScript = Join-Path $PSScriptRoot "6_encrypt_resource_pack.ps1"
+if (-not [string]::IsNullOrWhiteSpace($env:BOTW_PACK_KEY) -and (Test-Path -LiteralPath $encScript)) {
+    Write-Host ""
+    Write-Host "检测到环境变量 BOTW_PACK_KEY，自动继续生成中级加固加密资源包..." -ForegroundColor Cyan
+    $env:BOTW_INPUT_ZIP = $resPackZip
+    $env:BOTW_OUTPUT_ZIP = (Join-Path $outDir "BotW_ResourcePack_Enc.zip")
+    & $encScript
+} else {
+    Write-Host ""
+    Write-Host "下一步（中级加固模式）：" -ForegroundColor Cyan
+    Write-Host "  1) 运行 .\windows\6_encrypt_resource_pack.ps1 将 BotW_ResourcePack.zip 加密为 BotW_ResourcePack_Enc.zip" -ForegroundColor Gray
+    Write-Host "  2) 将 botw_shell_input.enc 上传到仓库 Release (标签名 shell-input-v1)，并触发 Build BotW Slim Shell IPA。" -ForegroundColor Gray
+}

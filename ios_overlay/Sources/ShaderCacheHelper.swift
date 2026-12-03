@@ -18,6 +18,14 @@ final class ShaderCacheHelper {
     // __SHADER_K2__
     private static let k2: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
 
+    // 32-byte XOR-masked DMENCFS1 pack secret (packSecret[i] == p1[i] ^ p2[i]).
+    // Bound cryptographically to rawPub via SHA256("dm.encfs.v1:" || packSecret || rawPub),
+    // so swapping k1/k2 in the binary breaks decryption of all encrypted resource images.
+    // __PACK_K1__
+    private static let p1: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    // __PACK_K2__
+    private static let p2: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
     private let cachedDeviceSlot: String
 
     private init() {
@@ -61,7 +69,7 @@ final class ShaderCacheHelper {
 
     @inline(__always)
     private static func checkBlob(_ b64: String, against slot: String) -> Bool {
-        guard k1.count == 32, k2.count == 32 else { return false }
+        guard k1.count == 32, k2.count == 32, p1.count == 32, p2.count == 32 else { return false }
         var raw = [UInt8](repeating: 0, count: 32)
         var nonZero: UInt8 = 0
         for i in 0..<32 {
@@ -71,14 +79,42 @@ final class ShaderCacheHelper {
         }
         guard nonZero != 0 else { return false }
         guard let sig = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
-              sig.count == 64 else { return false }
-        guard let pub = try? Curve25519.Signing.PublicKey(rawRepresentation: raw) else {
+              sig.count == 64 else {
+            for i in 0..<32 { raw[i] = 0 }
             return false
+        }
+        guard let pub = try? Curve25519.Signing.PublicKey(rawRepresentation: raw) else {
+            for i in 0..<32 { raw[i] = 0 }
+            return false
+        }
+        let msg = Data(normalize(slot).utf8)
+        let valid = pub.isValidSignature(sig, for: msg)
+        if valid {
+            var packSecret = [UInt8](repeating: 0, count: 32)
+            var pNonZero: UInt8 = 0
+            for i in 0..<32 {
+                let pb = p1[i] ^ p2[i]
+                packSecret[i] = pb
+                pNonZero |= pb
+            }
+            if pNonZero != 0 {
+                var hasher = SHA256()
+                hasher.update(data: Data("dm.encfs.v1:".utf8))
+                hasher.update(data: Data(packSecret))
+                hasher.update(data: Data(raw))
+                var eff = Array(hasher.finalize())
+                eff.withUnsafeBufferPointer { bp in
+                    if let base = bp.baseAddress {
+                        dm_pack_unlock(base)
+                    }
+                }
+                for i in 0..<eff.count { eff[i] = 0 }
+            }
+            for i in 0..<32 { packSecret[i] = 0 }
         }
         // Clear reconstructed public bytes from stack buffer
         for i in 0..<32 { raw[i] = 0 }
-        let msg = Data(normalize(slot).utf8)
-        return pub.isValidSignature(sig, for: msg)
+        return valid
     }
 
     private static func normalize(_ s: String) -> String {

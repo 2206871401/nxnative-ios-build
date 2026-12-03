@@ -11,15 +11,24 @@ from pathlib import Path
 OVERLAY_DIR = Path(__file__).resolve().parent
 
 
-def inject_xor_keys(swift_path: Path, k1_hex: str, k2_hex: str):
+def inject_xor_keys(swift_path: Path, k1_hex: str, k2_hex: str, pk1_hex: str = "", pk2_hex: str = ""):
     k1 = bytes.fromhex(k1_hex.strip())
     k2 = bytes.fromhex(k2_hex.strip())
     if len(k1) != 32 or len(k2) != 32:
         raise ValueError(f"SHADER_K1 and SHADER_K2 must each be 64 hex chars (32 bytes); got {len(k1)} and {len(k2)}")
     if all((a ^ b) == 0 for a, b in zip(k1, k2)):
         raise ValueError("SHADER_K1 ^ SHADER_K2 must not be all zeros")
+    pk1 = bytes.fromhex(pk1_hex.strip())
+    pk2 = bytes.fromhex(pk2_hex.strip())
+    if len(pk1) != 32 or len(pk2) != 32:
+        raise ValueError(f"PACK_K1 and PACK_K2 must each be 64 hex chars (32 bytes); got {len(pk1)} and {len(pk2)}")
+    if all((a ^ b) == 0 for a, b in zip(pk1, pk2)):
+        raise ValueError("PACK_K1 ^ PACK_K2 must not be all zeros")
+
     k1_str = ", ".join(f"0x{b:02X}" for b in k1)
     k2_str = ", ".join(f"0x{b:02X}" for b in k2)
+    p1_str = ", ".join(f"0x{b:02X}" for b in pk1)
+    p2_str = ", ".join(f"0x{b:02X}" for b in pk2)
     text = swift_path.read_text(encoding="utf-8")
     text, n1 = re.subn(
         r"// __SHADER_K1__\n\s*private static let k1: \[UInt8\] = \[[^\]]+\]",
@@ -33,38 +42,348 @@ def inject_xor_keys(swift_path: Path, k1_hex: str, k2_hex: str):
         text,
         count=1,
     )
-    if n1 != 1 or n2 != 1:
-        raise RuntimeError("Failed to inject SHADER_K1 / SHADER_K2 into ShaderCacheHelper.swift")
+    text, n3 = re.subn(
+        r"// __PACK_K1__\n\s*private static let p1: \[UInt8\] = \[[^\]]+\]",
+        f"// __PACK_K1__\n    private static let p1: [UInt8] = [{p1_str}]",
+        text,
+        count=1,
+    )
+    text, n4 = re.subn(
+        r"// __PACK_K2__\n\s*private static let p2: \[UInt8\] = \[[^\]]+\]",
+        f"// __PACK_K2__\n    private static let p2: [UInt8] = [{p2_str}]",
+        text,
+        count=1,
+    )
+    if n1 != 1 or n2 != 1 or n3 != 1 or n4 != 1:
+        raise RuntimeError(f"Failed to inject SHADER_K1/K2 or PACK_K1/K2 into ShaderCacheHelper.swift ({n1},{n2},{n3},{n4})")
     swift_path.write_text(text, encoding="utf-8")
-    print("[overlay] Injected 32-byte XOR-masked public key into ShaderCacheHelper.swift")
+    print("[overlay] Injected 32-byte XOR-masked Ed25519 pubkey + DMENCFS1 pack secret into ShaderCacheHelper.swift")
+
+
+def patch_romfs_image_h(romfs_h: Path):
+    text = romfs_h.read_text(encoding="utf-8")
+
+    # 1. Include dm_pack_crypto.h and extend romfs_img struct with enc + nonce[12]
+    old_struct = 'typedef struct { int fd; uint64_t n, damaged; img_ent *e; const char *names; } romfs_img;'
+    assert old_struct in text, "romfs_img struct not found in romfs_image.h"
+    new_struct = (
+        '#include "dm_pack_crypto.h"\n'
+        'typedef struct { int fd; uint64_t n, damaged; img_ent *e; const char *names; uint8_t enc; uint8_t nonce[12]; } romfs_img;'
+    )
+    text = text.replace(old_struct, new_struct, 1)
+
+    # 2. Add romfs_image_read_dec right after romfs_image_read
+    old_read_end = """        got += (size_t)n;
+    }
+    return 1;
+}"""
+    assert old_read_end in text, "romfs_image_read end not found in romfs_image.h"
+    new_read_end = old_read_end + """
+static int romfs_image_read_dec(const romfs_img *m, void *buf, size_t size, off_t off) {
+    if (!m || !romfs_image_read(m->fd, buf, size, off)) return 0;
+    if (m->enc && size > 0) {
+        uint8_t k[32];
+        if (!dm_pack_get_key(k)) { dm_memzero(buf, size); errno = EACCES; return 0; }
+        dm_chacha20_xor_at(k, m->nonce, (uint64_t)off, buf, size);
+        dm_memzero(k, sizeof k);
+    }
+    return 1;
+}"""
+    text = text.replace(old_read_end, new_read_end, 1)
+
+    # 3. Replace romfs_image_open body with strict DMENCFS1 encrypted loader
+    old_open = """static romfs_img *romfs_image_open(const char *path) {
+    int fd = open(path, O_RDONLY); struct stat st; uint8_t h[32]; romfs_img *m = NULL; uint64_t ioff, isz, n;
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) || !romfs_image_read(fd, h, sizeof h, 0)) goto bad;
+    errno = EINVAL;
+    if (memcmp(h, "DMROMFS1", 8) || st.st_size < (off_t)sizeof h) goto bad;
+    memcpy(&ioff, h + 8, 8); memcpy(&isz, h + 16, 8); memcpy(&n, h + 24, 8);
+    if (!n || n > UINT32_MAX || ioff < sizeof h || ioff > (uint64_t)st.st_size || isz != (uint64_t)st.st_size - ioff || isz > SIZE_MAX || n > isz / sizeof(img_ent)) goto bad;
+    if (!(m = calloc(1, sizeof *m))) goto bad;
+    m->fd = fd;
+    if (!(m->e = malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;"""
+    assert old_open in text, "romfs_image_open header block not found in romfs_image.h"
+
+    new_open = """static romfs_img *romfs_image_open(const char *path) {
+    int fd = open(path, O_RDONLY); struct stat st; uint8_t h[DM_ENCFS_HEADER_SIZE]; uint8_t key[32]; romfs_img *m = NULL; uint64_t ioff, isz, n; uint32_t flags = 0;
+    memset(key, 0, sizeof key);
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) || st.st_size < (off_t)sizeof h || !romfs_image_read(fd, h, sizeof h, 0)) goto bad;
+    errno = EINVAL;
+    if (memcmp(h, DM_ENCFS_MAGIC, DM_ENCFS_MAGIC_LEN) != 0) goto bad;
+    memcpy(&flags, h + 20, 4);
+    if (flags != 0) goto bad;
+    if (!dm_pack_get_key(key)) { errno = EACCES; goto bad; }
+    uint8_t meta[DM_ENCFS_META_LEN];
+    memcpy(meta, h + DM_ENCFS_META_OFF, sizeof meta);
+    dm_chacha20_xor_at(key, h + 8, DM_ENCFS_META_OFF, meta, sizeof meta);
+    memcpy(&ioff, meta + 0, 8); memcpy(&isz, meta + 8, 8); memcpy(&n, meta + 16, 8);
+    dm_memzero(meta, sizeof meta);
+    if (!n || n > UINT32_MAX || ioff < sizeof h || ioff > (uint64_t)st.st_size || isz != (uint64_t)st.st_size - ioff || isz > SIZE_MAX || n > isz / sizeof(img_ent)) goto bad;
+    if (!(m = calloc(1, sizeof *m))) goto bad;
+    m->fd = fd;
+    m->enc = 1;
+    memcpy(m->nonce, h + 8, DM_ENCFS_NONCE_LEN);
+    if (!(m->e = malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;
+    dm_chacha20_xor_at(key, m->nonce, ioff, m->e, (size_t)isz);
+    dm_memzero(key, sizeof key);"""
+    text = text.replace(old_open, new_open, 1)
+
+    old_bad = """bad: {
+    int e = errno ? errno : EINVAL;"""
+    assert old_bad in text, "bad label not found in romfs_image.h"
+    new_bad = """bad: {
+    dm_memzero(key, sizeof key);
+    int e = errno ? errno : EINVAL;"""
+    text = text.replace(old_bad, new_bad, 1)
+
+    romfs_h.write_text(text, encoding="utf-8")
+    print("[overlay] Patched romfs_image.h for strict DMENCFS1 ChaCha20 decryption")
+
+
+def patch_hle_fs_c(hle_fs_c: Path):
+    text = hle_fs_c.read_text(encoding="utf-8")
+
+    # 1. Strict AOC .img only (disallow loose plaintext numeric folders)
+    old_aoc_dir = """static int aoc_dir(char *dir, size_t n, int index) {
+    const char *base = getenv("DM_AOC_DIR"); struct stat st;
+    if (base && *base && snprintf(dir, n, "%s/%d.img", base, index) < (int)n && !stat(dir, &st) && S_ISREG(st.st_mode)) return 1;
+    return base && *base && snprintf(dir, n, "%s/%d", base, index) < (int)n && !stat(dir, &st) && S_ISDIR(st.st_mode);
+}"""
+    assert old_aoc_dir in text, "aoc_dir not found in hle_fs.c"
+    new_aoc_dir = """static int aoc_dir(char *dir, size_t n, int index) {
+    const char *base = getenv("DM_AOC_DIR"); struct stat st;
+    return base && *base && snprintf(dir, n, "%s/%d.img", base, index) < (int)n && !stat(dir, &st) && S_ISREG(st.st_mode);
+}"""
+    text = text.replace(old_aoc_dir, new_aoc_dir, 1)
+
+    # 2. On-the-fly ChaCha20 decryption in h_fs_ReadFile for encrypted IMG_H handles
+    old_read_setup = """    size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
+    if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
+        const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
+        fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
+        sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
+    }"""
+    assert old_read_setup in text, "IMG_H block not found in h_fs_ReadFile"
+    new_read_setup = """    size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
+    const romfs_img *rimg = NULL;
+    if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
+        rimg = g_mnt[IMG_M(h)].img;
+        const img_ent *x = &rimg->e[IMG_K(h)];
+        fd = rimg->fd; base = (int64_t)x->a;
+        sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
+    }"""
+    text = text.replace(old_read_setup, new_read_setup, 1)
+
+    old_read_done = """        if (r == 0) break;
+        got += r;
+    }
+    *out = got;"""
+    assert old_read_done in text, "ReadFile loop tail not found in hle_fs.c"
+    new_read_done = """        if (r == 0) break;
+        got += r;
+    }
+    if (rimg && rimg->enc && got > 0) {
+        uint8_t k[32];
+        if (!dm_pack_get_key(k)) { dm_memzero(buf, got); *out = 0; return RES_FAIL; }
+        dm_chacha20_xor_at(k, rimg->nonce, (uint64_t)(base + off), buf, got);
+        dm_memzero(k, sizeof k);
+    }
+    *out = got;"""
+    text = text.replace(old_read_done, new_read_done, 1)
+
+    # 3. Enforce strict encrypted .img on MountRom (reject loose romfs folder / overlay bypass)
+    old_mount_rom = """    Result r = mount(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1);
+    const char *overlay = getenv("DM_ROMFS_OVERLAY");
+    if (r == RES_OK && overlay) {
+        PATH_LOCK();
+        for (int i = 0; i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) {
+            strlcpy(g_mnt[i].overlay, overlay, sizeof g_mnt[i].overlay); break;
+        }
+    }
+    return r;"""
+    assert old_mount_rom in text, "h_fs_MountRom body not found in hle_fs.c"
+    new_mount_rom = """    const char *rp = envdir("DM_ROMFS", "romfs", b, sizeof b);
+    struct stat rst;
+    if (stat(rp, &rst) || !S_ISREG(rst.st_mode))
+        die("encrypted DMENCFS1 romfs.img required (got %s)", rp);
+    return mount(name, rp, 1);"""
+    text = text.replace(old_mount_rom, new_mount_rom, 1)
+
+    hle_fs_c.write_text(text, encoding="utf-8")
+    print("[overlay] Patched hle_fs.c for on-the-fly DMENCFS1 ReadFile decryption + strict RomFS/AOC .img")
+
+
+def patch_hle_misc_c(hle_misc_c: Path):
+    text = hle_misc_c.read_text(encoding="utf-8")
+    old_line = "if (ent->d_name[0] >= '1' && ent->d_name[0] <= '9' && (!*end || !strcmp(end, \".img\")) && i >= 1 && i <= 2000) seen[i] = 1;"
+    assert old_line in text, "aoc_load entry check not found in hle_misc.c"
+    new_line = "if (ent->d_name[0] >= '1' && ent->d_name[0] <= '9' && !strcmp(end, \".img\") && i >= 1 && i <= 2000) seen[i] = 1;"
+    text = text.replace(old_line, new_line, 1)
+    hle_misc_c.write_text(text, encoding="utf-8")
+    print("[overlay] Patched hle_misc.c for strict AOC .img enumeration")
+
+
+def patch_msl_image_h(msl_h: Path):
+    text = msl_h.read_text(encoding="utf-8")
+    old_map = """static int msl_image_map(const romfs_img *m, const img_ent *x, msl_map *out) {
+    if (!x->b) { errno = EINVAL; return 0; }
+    uint64_t delta = x->a % (uint64_t)getpagesize();"""
+    assert old_map in text, "msl_image_map not found in msl_image.h"
+    new_map = """static int msl_image_map(const romfs_img *m, const img_ent *x, msl_map *out) {
+    if (!x->b) { errno = EINVAL; return 0; }
+    if (m->enc) {
+        void *p = mmap(NULL, (size_t)x->b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) return 0;
+        if (!romfs_image_read_dec(m, p, (size_t)x->b, (off_t)x->a)) {
+            int e = errno ? errno : EIO;
+            munmap(p, (size_t)x->b);
+            errno = e;
+            return 0;
+        }
+        out->base = p; out->base_len = (size_t)x->b; out->data = p; out->size = (size_t)x->b;
+        return 1;
+    }
+    uint64_t delta = x->a % (uint64_t)getpagesize();"""
+    text = text.replace(old_map, new_map, 1)
+    msl_h.write_text(text, encoding="utf-8")
+    print("[overlay] Patched msl_image.h for encrypted DMENCFS1 Metal shader mapping")
+
+
+def patch_nvn_mtl_m(nvn_m: Path):
+    text = nvn_m.read_text(encoding="utf-8")
+
+    # 1. msl_data: strictly read through encrypted msl_image_file + romfs_image_read_dec
+    old_msl_data = """static NSData *msl_data(NSString *path) {   // a file of the library, nil when it has none
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (d) return d;
+    romfs_img *m; const img_ent *x = msl_image_file(path, &m);
+    if (!x) {
+        NSString *live = live_artifact(path.lastPathComponent);
+        return live ? [NSData dataWithContentsOfFile:live] : nil;
+    }
+    NSMutableData *o = [NSMutableData dataWithLength:(NSUInteger)x->b];
+    return romfs_image_read(m->fd, o.mutableBytes, (size_t)x->b, (off_t)x->a) ? o : nil;
+}"""
+    assert old_msl_data in text, "msl_data not found in nvn_mtl.m"
+    new_msl_data = """static NSData *msl_data(NSString *path) {   // strict encrypted shader image reader
+    romfs_img *m; const img_ent *x = msl_image_file(path, &m);
+    if (!x) return nil;
+    NSMutableData *o = [NSMutableData dataWithLength:(NSUInteger)x->b];
+    return romfs_image_read_dec(m, o.mutableBytes, (size_t)x->b, (off_t)x->a) ? o : nil;
+}"""
+    text = text.replace(old_msl_data, new_msl_data, 1)
+
+    # 2. shmap_read: check b-<chain>.img strictly
+    old_msl_check = """    if (![NSFileManager.defaultManager fileExistsAtPath:g_msl_dir]) {
+        NSString *image = [g_msl_dir stringByAppendingString:@".img"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:image]) MLOG("shader libraries: one file, %s", image.UTF8String);
+        else MLOG("[RED] shader library %s (a folder or a .img file) does not exist: translation chain version %s of this source tree has not been built yet (dm/gfx/tools/dmsh_build.py)", g_msl_dir.UTF8String, DMSH_CHAIN);
+    }"""
+    assert old_msl_check in text, "shmap_read g_msl_dir check not found in nvn_mtl.m"
+    new_msl_check = """    {
+        NSString *image = [g_msl_dir stringByAppendingString:@".img"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:image]) MLOG("shader libraries: encrypted image %s", image.UTF8String);
+        else MLOG("[RED] encrypted shader library %s does not exist (chain %s)", image.UTF8String, DMSH_CHAIN);
+    }"""
+    text = text.replace(old_msl_check, new_msl_check, 1)
+
+    # 3. lib_from_file: strictly read through encrypted msl_image_file + msl_image_map
+    old_lib_fn = """static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
+    if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared, and only this file's pages are mapped
+        int open_errno = errno; romfs_img *img; const img_ent *x = msl_image_file(path, &img); msl_map f;
+        if (x && msl_image_map(img, x, &f)) return lib_from_map(f, err);
+        NSString *live = !x ? live_artifact(path.lastPathComponent) : nil;
+        if (live) {
+            fd = open(live.fileSystemRepresentation, O_RDONLY);
+            if (fd < 0) {
+                NSString *sourcePath = [[live stringByDeletingPathExtension] stringByAppendingString:@".runtime.metal"];
+                NSString *source = [NSString stringWithContentsOfFile:sourcePath encoding:NSUTF8StringEncoding error:nil];
+                if (source) {
+                    MTLCompileOptions *options = [MTLCompileOptions new];
+                    options.languageVersion = MTLLanguageVersion4_0;
+                    options.preserveInvariance = YES;
+                    options.mathMode = MTLMathModeRelaxed;
+                    plain_compile_begin();
+                    NSError *error = nil;
+                    id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:options error:&error];
+                    return lib_tag(compile_done(lib, error, err), lib_digest(source.UTF8String, [source lengthOfBytesUsingEncoding:NSUTF8StringEncoding]));
+                }
+            }
+        }
+        else if (!x) errno = open_errno;
+    }
+    if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) { if (fd >= 0) close(fd); if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"cannot open %@", path]}]; return nil; }
+    size_t len = (size_t)st.st_size; void *m = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0); int map_errno = errno; close(fd);
+    if (m == MAP_FAILED) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:map_errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"mmap failed %@", path]}]; return nil; }
+    return lib_from_map((msl_map){.data = m, .size = len, .base = m, .base_len = len}, err);
+}"""
+    assert old_lib_fn in text, "lib_from_file anchor not found in nvn_mtl.m"
+    new_lib_fn = """static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
+    romfs_img *img; const img_ent *x = msl_image_file(path, &img); msl_map f;
+    if (x && msl_image_map(img, x, &f)) return lib_from_map(f, err);
+    if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno ? errno : ENOENT userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"cannot open encrypted shader %@", path]}];
+    return nil;
+}"""
+    text = text.replace(old_lib_fn, new_lib_fn, 1)
+
+    # 4. msl_has: strictly check msl_image_file
+    old_msl_has = "static int msl_has(NSString *path) { romfs_img *m; return !access(path.fileSystemRepresentation, F_OK) || msl_image_file(path, &m) != NULL; }"
+    assert old_msl_has in text, "msl_has not found in nvn_mtl.m"
+    new_msl_has = "static int msl_has(NSString *path) { romfs_img *m; return msl_image_file(path, &m) != NULL; }"
+    text = text.replace(old_msl_has, new_msl_has, 1)
+
+    nvn_m.write_text(text, encoding="utf-8")
+    print("[overlay] Patched nvn_mtl.m for strict DMENCFS1 encrypted MSL shader loading")
 
 
 def patch_main_m(main_m: Path):
     text = main_m.read_text(encoding="utf-8")
 
-    # 1. Include dmsh_chain.h and declare dm_shader_cache_probe
+    # 1. Include dmsh_chain.h and dm_pack_crypto.h and declare dm_shader_cache_probe
     target_inc = '#include "player_env.h"'
     assert target_inc in text, "player_env.h include not found in main.m"
     text = text.replace(
         target_inc,
-        '#include "player_env.h"\n#include "dmsh_chain.h"\nextern int dm_shader_cache_probe(void);',
+        '#include "player_env.h"\n#include "dmsh_chain.h"\n#include "dm_pack_crypto.h"\nextern int dm_shader_cache_probe(void);',
         1,
     )
 
-    # 2. Enhance romfs_locate to search Documents/GameData first
-    old_romfs_block = '    for (NSString *img in romfs_document_images(doc)) {'
-    assert old_romfs_block in text, "romfs_document_images loop not found in main.m"
-    gd_search = (
-        '    NSString *gd = [doc stringByAppendingPathComponent:@"GameData"];\n'
-        '    for (NSString *img in romfs_document_images(gd)) {\n'
-        '        if (romfs_image_complete(img) && romfs_identity_accepts(img)) return img;\n'
-        '    }\n'
-        '    for (NSString *d in @[[gd stringByAppendingPathComponent:@"romfs"], gd]) {\n'
-        '        if ([fm fileExistsAtPath:[d stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]]) return d;\n'
-        '    }\n'
-        '    for (NSString *img in romfs_document_images(doc)) {'
-    )
-    text = text.replace(old_romfs_block, gd_search, 1)
+    # 2. Strictly accept ONLY encrypted romfs.img in romfs_locate (no loose plaintext romfs/ fallback)
+    old_romfs_locate = """    for (NSString *img in romfs_document_images(doc)) {
+        if (!romfs_image_complete(img) || !romfs_identity_accepts(img)) continue;
+        // A folder copy from before images is now dead weight of up to many GB (often cut off partway). Deleting its 300,000 files here took longer than iOS allows an app to start
+        // (Tears of the Kingdom: killed on a black screen), so it is moved aside at once and deleted in the background, leftovers of an interrupted delete included
+        NSString *old = [doc stringByAppendingPathComponent:@"romfs"], *tmp = NSTemporaryDirectory();
+        if ([fm fileExistsAtPath:old] && [fm moveItemAtPath:old toPath:[tmp stringByAppendingPathComponent:[@"romfs-old-" stringByAppendingString:NSUUID.UUID.UUIDString]] error:nil])
+            fprintf(stderr, "boot: Documents/romfs moved aside for deletion (Documents/%s replaces it)\\n", img.lastPathComponent.UTF8String);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+            NSFileManager *bfm = [NSFileManager new];
+            for (NSString *n in [bfm contentsOfDirectoryAtPath:tmp error:nil]) if ([n hasPrefix:@"romfs-old-"]) [bfm removeItemAtPath:[tmp stringByAppendingPathComponent:n] error:nil];
+        });
+        return img;
+    }
+    NSString *bundledImage = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.img"];
+    NSString *documentFolder = [doc stringByAppendingPathComponent:@"romfs"];
+    if ([fm fileExistsAtPath:[documentFolder stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]]) return documentFolder;
+    if (romfs_image_complete(bundledImage)) return bundledImage;
+    for (NSString *d in @[[doc stringByAppendingPathComponent:@"romfs"], [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs"]])
+        if ([fm fileExistsAtPath:[d stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]]) return d;   // only a directory containing the game profile's romfs_marker path counts (Mario: System/Resource, the resource size table)
+    return nil;"""
+    assert old_romfs_locate in text, "romfs_locate body not found in main.m"
+    new_romfs_locate = """    NSString *gd = [doc stringByAppendingPathComponent:@"GameData"];
+    for (NSString *img in romfs_document_images(gd)) {
+        if (romfs_image_complete(img) && romfs_identity_accepts(img)) return img;
+    }
+    for (NSString *img in romfs_document_images(doc)) {
+        if (romfs_image_complete(img) && romfs_identity_accepts(img)) return img;
+    }
+    NSString *bundledImage = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.img"];
+    if (romfs_image_complete(bundledImage)) return bundledImage;
+    return nil;"""
+    text = text.replace(old_romfs_locate, new_romfs_locate, 1)
 
     # 3. Enhance aoc_locate to search Documents/GameData/aoc first
     old_aoc = '    for (NSString *d in @[[doc stringByAppendingPathComponent:@"aoc"], [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"aoc"]]) {'
@@ -77,8 +396,8 @@ def patch_main_m(main_m: Path):
     assert old_excl in text, "backup exclusion list not found in main.m"
     text = text.replace(old_excl, '@[@"GameData", @"Shaders", @"romfs", @"aoc", @"temp", @"save-backups"]', 1)
 
-    # 5. Update boot_env() so missing RomFS/Shaders does NOT block UI startup,
-    #    and expose front_ios_prepare_runtime / marker / chain / romfs_image_valid helpers.
+    # 5. Update boot_env(): run dm_shader_cache_probe() BEFORE front_ios_prepare_runtime()
+    #    so an already-authorized device unlocks DMENCFS1 before romfs_image_open validates.
     old_boot_tail = """    NSString *dm = program_env();
     if (!dm) { romfs_identity_report(doc); fprintf(stderr, "boot: game files not found (Documents/romfs.img, Documents/romfs or <App>/romfs)\\n"); return 0; }
     setenv("DM_SAVE", [doc stringByAppendingPathComponent:@"save"].fileSystemRepresentation, 0);
@@ -105,17 +424,20 @@ def patch_main_m(main_m: Path):
     setenv("DM_APP_DM", [res stringByAppendingPathComponent:@"dm"].fileSystemRepresentation, 0);
     chdir(doc.fileSystemRepresentation);
     int front_ios_prepare_runtime(void);
-    int ready = front_ios_prepare_runtime();
-    if (ready && dm_shader_cache_probe()) {
+    int authed = dm_shader_cache_probe();
+    int ready = authed ? front_ios_prepare_runtime() : 0;
+    if (ready && authed) {
         dm_host_preload_start(g_argc, g_argv);
-    } else if (!ready) {
+    } else if (!authed) {
+        fprintf(stderr, "boot: awaiting device authorization before unlocking encrypted resource pack\\n");
+    } else {
         romfs_identity_report(doc);
-        fprintf(stderr, "boot: awaiting external resource pack in Documents/GameData and Documents/Shaders\\n");
+        fprintf(stderr, "boot: awaiting encrypted DMENCFS1 resource pack in Documents/GameData and Documents/Shaders\\n");
     }
     return ready;"""
     text = text.replace(old_boot_tail, new_boot_tail, 1)
 
-    # 6. Update program_env() to resolve msl from Documents/Shaders/msl -> Documents/Shaders -> <App>/msl
+    # 6. Update program_env() to strictly require encrypted b-<chain>.img (no loose b-<chain>/ folder)
     old_msl_set = """    setenv("DM_ROMFS", romfs.fileSystemRepresentation, 0);
     // The RomFS of the application's other programs (scripts/pack_nup.py, a Switch 2 Edition's Switch 1 program), which the game mounts by program index (hle_fs.c): in the app beside its
     // RomFS, also when that RomFS is Documents/romfs.img
@@ -131,17 +453,16 @@ def patch_main_m(main_m: Path):
     setenv("DM_NVN_SHMAP", [dmdir stringByAppendingPathComponent:@"shader_map.tsv"].fileSystemRepresentation, 1);
     NSString *shRoot = [doc stringByAppendingPathComponent:@"Shaders"];
     NSString *mslImg = [NSString stringWithFormat:@"b-%s.img", DMSH_CHAIN];
-    NSString *mslDir = [NSString stringWithFormat:@"b-%s", DMSH_CHAIN];
     NSString *chosenMsl = nil;
     for (NSString *cand in @[[shRoot stringByAppendingPathComponent:@"msl"], shRoot, msl]) {
-        if ([fm fileExistsAtPath:[cand stringByAppendingPathComponent:mslImg]] ||
-            [fm fileExistsAtPath:[cand stringByAppendingPathComponent:mslDir]]) {
+        NSString *candImg = [cand stringByAppendingPathComponent:mslImg];
+        if ([fm fileExistsAtPath:candImg] && romfs_image_complete(candImg)) {
             chosenMsl = cand;
             break;
         }
     }
     if (!chosenMsl) return nil;
-    fprintf(stderr, "boot: shaders %s\\n", chosenMsl.fileSystemRepresentation);
+    fprintf(stderr, "boot: encrypted shaders %s\\n", chosenMsl.fileSystemRepresentation);
     setenv("DM_MSL_DIR", chosenMsl.fileSystemRepresentation, 1);"""
     text = text.replace(old_msl_set, new_msl_set, 1)
 
@@ -154,9 +475,20 @@ def patch_main_m(main_m: Path):
 const char *front_ios_expected_msl_chain(void) { return DMSH_CHAIN; }
 int front_ios_romfs_image_valid(const char *path) {
     if (!path || !*path) return 0;
-    return romfs_image_complete([NSString stringWithUTF8String:path]);
+    if (dm_pack_is_unlocked() || dm_shader_cache_probe()) {
+        return romfs_image_complete([NSString stringWithUTF8String:path]) ? 1 : 0;
+    }
+    return dm_pack_probe_header(path) ? 2 : 0;
+}
+int front_ios_msl_image_valid(const char *path) {
+    if (!path || !*path) return 0;
+    if (dm_pack_is_unlocked() || dm_shader_cache_probe()) {
+        return romfs_image_complete([NSString stringWithUTF8String:path]) ? 1 : 0;
+    }
+    return dm_pack_probe_header(path) ? 2 : 0;
 }
 int front_ios_prepare_runtime(void) {
+    if (!dm_shader_cache_probe()) { g_boot_ok = 0; return 0; }
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
     NSString *res = NSBundle.mainBundle.resourcePath;
@@ -178,12 +510,12 @@ int front_ios_prepare_runtime(void) {
     return 1;
 }
 void front_ios_boot(void) {   // Called by front_ios.m once the window and Metal view exist
-    if (!dm_shader_cache_probe()) { _exit(0); }
+    if (!dm_shader_cache_probe() || !dm_pack_is_unlocked()) { _exit(0); }
     static int once; if (once++ || !g_boot_ok) return;"""
     text = text.replace(old_boot_fn, helpers_and_guard, 1)
 
     main_m.write_text(text, encoding="utf-8")
-    print("[overlay] Patched main.m for external Documents/GameData + Documents/Shaders + Guard #3")
+    print("[overlay] Patched main.m for strict DMENCFS1 + Guard #3 before Metal/engine start")
 
 
 def patch_front_ios_m(front_m: Path):
@@ -339,11 +671,24 @@ def patch_build_ipa_sh(build_sh: Path, strip_mode: str = "dylib_compat"):
     print(f"[overlay] Patched build_ipa.sh for DM_SLIM_SHELL=YES (strip_mode={strip_mode})")
 
 
-def apply_overlay(nxnative_dir: Path, k1_hex: str, k2_hex: str, strip_mode: str = "dylib_compat"):
+def apply_overlay(
+    nxnative_dir: Path,
+    k1_hex: str,
+    k2_hex: str,
+    pk1_hex: str = "",
+    pk2_hex: str = "",
+    strip_mode: str = "dylib_compat",
+):
     ios_dir = nxnative_dir / "dm" / "ios"
     src_dir = ios_dir / "Sources"
+    host_dir = nxnative_dir / "dm" / "host"
+    nvn_dir = nxnative_dir / "dm" / "gfx" / "nvn"
 
-    # Copy overlay Swift/header sources
+    # Copy shared DMENCFS1 ChaCha20 header into dm/host (on include path for host, nvn, and iOS Sources)
+    shutil.copy2(OVERLAY_DIR / "pack_crypto" / "dm_pack_crypto.h", host_dir / "dm_pack_crypto.h")
+    print(f"[overlay] Copied dm_pack_crypto.h -> {host_dir / 'dm_pack_crypto.h'}")
+
+    # Copy overlay Swift/C/header sources (includes dm_pack_crypto.c)
     for f in (OVERLAY_DIR / "Sources").iterdir():
         if f.is_file():
             shutil.copy2(f, src_dir / f.name)
@@ -352,10 +697,17 @@ def apply_overlay(nxnative_dir: Path, k1_hex: str, k2_hex: str, strip_mode: str 
     # Copy exported_symbols.txt to dm/ios/
     shutil.copy2(OVERLAY_DIR / "exported_symbols.txt", ios_dir / "exported_symbols.txt")
 
-    # Inject XOR-masked public key bytes
-    inject_xor_keys(src_dir / "ShaderCacheHelper.swift", k1_hex, k2_hex)
+    # Inject XOR-masked Ed25519 public key + DMENCFS1 pack secret shares
+    inject_xor_keys(src_dir / "ShaderCacheHelper.swift", k1_hex, k2_hex, pk1_hex, pk2_hex)
 
-    # Patch upstream files
+    # Patch upstream C/ObjC engine for strict DMENCFS1 ChaCha20 on-the-fly decryption
+    patch_romfs_image_h(host_dir / "romfs_image.h")
+    patch_hle_fs_c(host_dir / "hle_fs.c")
+    patch_hle_misc_c(host_dir / "hle_misc.c")
+    patch_msl_image_h(nvn_dir / "msl_image.h")
+    patch_nvn_mtl_m(nvn_dir / "nvn_mtl.m")
+
+    # Patch upstream iOS launcher/build files
     patch_main_m(src_dir / "main.m")
     patch_front_ios_m(src_dir / "front_ios.m")
     patch_launcher_row_swift(src_dir / "LauncherRow.swift")
@@ -375,9 +727,13 @@ def main():
     strip_mode = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("STRIP_MODE", "dylib_compat")
     k1_hex = os.environ.get("SHADER_K1", "")
     k2_hex = os.environ.get("SHADER_K2", "")
+    pk1_hex = os.environ.get("PACK_K1", "")
+    pk2_hex = os.environ.get("PACK_K2", "")
     if not k1_hex or not k2_hex:
         sys.exit("ERROR: SHADER_K1 and SHADER_K2 environment variables must be set (64 hex chars each, from tools/keygen.py)")
-    apply_overlay(nx_dir, k1_hex, k2_hex, strip_mode=strip_mode)
+    if not pk1_hex or not pk2_hex:
+        sys.exit("ERROR: PACK_K1 and PACK_K2 environment variables must be set (64 hex chars each, from tools/keygen.py --pack-key)")
+    apply_overlay(nx_dir, k1_hex, k2_hex, pk1_hex, pk2_hex, strip_mode=strip_mode)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -35,6 +36,8 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent
 KEY_FILE = BASE_DIR / "private_key.pem"
 MASK_FILE = BASE_DIR / "public_mask.json"
+PACK_KEY_FILE = BASE_DIR / "pack_key.json"
+PACK_KEY_DOMAIN = b"dm.encfs.v1:"
 
 
 def normalize_device_code(raw: str) -> str:
@@ -87,22 +90,81 @@ def load_or_create_xor_pair(pub_raw: bytes, mask_path: Path, force_new: bool = F
     return k1, k2
 
 
+def derive_effective_pack_key(pack_secret: bytes, pub_raw: bytes) -> bytes:
+    """Derive 32-byte ChaCha20 key bound to BOTH pack_secret and Ed25519 public key.
+    Matches ShaderCacheHelper.swift: SHA256("dm.encfs.v1:" || packSecret || rawPub)."""
+    assert len(pack_secret) == 32 and len(pub_raw) == 32
+    return hashlib.sha256(PACK_KEY_DOMAIN + pack_secret + pub_raw).digest()
+
+
+def load_or_create_pack_key(pub_raw: bytes, pack_path: Path, force_new: bool = False):
+    assert len(pub_raw) == 32
+    if not force_new and pack_path.is_file():
+        try:
+            saved = json.loads(pack_path.read_text(encoding="utf-8"))
+            p1 = bytes.fromhex(saved["p1"])
+            p2 = bytes.fromhex(saved["p2"])
+            if len(p1) == 32 and len(p2) == 32:
+                secret = bytes(a ^ b for a, b in zip(p1, p2))
+                if any(secret):
+                    eff = derive_effective_pack_key(secret, pub_raw)
+                    return p1, p2, eff
+        except Exception:
+            pass
+
+    secret = secrets.token_bytes(32)
+    while not any(secret):
+        secret = secrets.token_bytes(32)
+    p2 = secrets.token_bytes(32)
+    p1 = bytes(s ^ m for s, m in zip(secret, p2))
+    eff = derive_effective_pack_key(secret, pub_raw)
+    pack_path.write_text(
+        json.dumps(
+            {
+                "p1": p1.hex(),
+                "p2": p2.hex(),
+                "effective_pack_key": eff.hex(),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(pack_path, 0o600)
+    except OSError:
+        pass
+    print(f"[已生成] 加密资源包密钥已保存至: {pack_path}（请妥善备份，切勿上传公开仓库）\n")
+    return p1, p2, eff
+
+
 def fmt_swift_bytes(name: str, data: bytes) -> str:
     items = ", ".join(f"0x{b:02X}" for b in data)
     return f"private static let {name}: [UInt8] = [{items}]"
 
 
-def print_key_snippet(k1: bytes, k2: bytes):
-    print("=" * 68)
+def print_key_snippet(k1: bytes, k2: bytes, p1: bytes | None = None, p2: bytes | None = None, eff: bytes | None = None):
+    print("=" * 72)
     print("1) Swift 端内嵌 XOR 混淆公钥（粘贴到 ShaderCacheHelper.swift）:")
-    print("-" * 68)
+    print("-" * 72)
     print(fmt_swift_bytes("k1", k1))
     print(fmt_swift_bytes("k2", k2))
-    print("-" * 68)
-    print("2) GitHub Actions 云端构建参数 / Secrets（不含私钥，仅混淆公钥）:")
+    if p1 is not None and p2 is not None:
+        print(fmt_swift_bytes("p1", p1))
+        print(fmt_swift_bytes("p2", p2))
+    print("-" * 72)
+    print("2) GitHub Actions 云端构建参数 / Secrets（不含私钥）:")
     print(f"   SHADER_K1 = {k1.hex()}")
     print(f"   SHADER_K2 = {k2.hex()}")
-    print("=" * 68)
+    if p1 is not None and p2 is not None:
+        print(f"   PACK_K1   = {p1.hex()}")
+        print(f"   PACK_K2   = {p2.hex()}")
+    if eff is not None:
+        print("-" * 72)
+        print("3) Windows 加密资源包密钥（传给 6_encrypt_resource_pack.ps1 / 4_split_for_shell.ps1）:")
+        print(f"   BOTW_PACK_KEY = {eff.hex()}")
+        print("   ⚠️ 该密钥与当前 Ed25519 公钥强绑定：篡改 IPA 公钥会导致所有加密资源包无法解密！")
+    print("=" * 72)
 
 
 def sign_device_code(priv: ed25519.Ed25519PrivateKey, raw_code: str) -> tuple[str, str]:
@@ -128,11 +190,14 @@ def verify_device_code(pub: ed25519.Ed25519PublicKey, raw_code: str, token_b64: 
 
 
 def main():
-    ap = argparse.ArgumentParser(description="BotW iOS 离线 Ed25519 一机一码算号器")
+    ap = argparse.ArgumentParser(description="BotW iOS 离线 Ed25519 一机一码算号器 + DMENCFS1 资源包密钥生成")
     ap.add_argument("--key", type=Path, default=KEY_FILE, help="私钥路径 (默认: ./private_key.pem)")
     ap.add_argument("--mask", type=Path, default=MASK_FILE, help="掩码缓存路径 (默认: ./public_mask.json)")
-    ap.add_argument("--show-swift", action="store_true", help="仅打印 Swift k1/k2 数组和十六进制参数")
-    ap.add_argument("--new-mask", action="store_true", help="重新随机生成 XOR 掩码")
+    ap.add_argument("--pack-key-file", type=Path, default=PACK_KEY_FILE, help="资源包密钥文件路径 (默认: ./pack_key.json)")
+    ap.add_argument("--show-swift", action="store_true", help="打印 Swift k1/k2/p1/p2 数组和十六进制参数")
+    ap.add_argument("--pack-key", action="store_true", help="查看或生成 DMENCFS1 资源包密钥 (PACK_K1/PACK_K2/BOTW_PACK_KEY)")
+    ap.add_argument("--new-mask", action="store_true", help="重新随机生成公钥 XOR 掩码 (k1, k2)（不影响已签发授权码）")
+    ap.add_argument("--new-pack-key", action="store_true", help="重新随机生成资源包密钥（旧加密资源包将失效）")
     ap.add_argument("--code", type=str, help="直接为指定机器码签发授权码")
     ap.add_argument("--verify", nargs=2, metavar=("DEVICE_CODE", "TOKEN_B64"), help="本地验签测试")
     args = ap.parse_args()
@@ -144,14 +209,15 @@ def main():
         format=serialization.PublicFormat.Raw,
     )
     k1, k2 = load_or_create_xor_pair(pub_raw, args.mask, force_new=args.new_mask)
+    p1, p2, eff = load_or_create_pack_key(pub_raw, args.pack_key_file, force_new=args.new_pack_key)
 
     if args.verify:
         ok = verify_device_code(pub, args.verify[0], args.verify[1])
         print("验签结果:", "PASS ✅" if ok else "FAIL ❌")
         sys.exit(0 if ok else 1)
 
-    if args.show_swift or args.new_mask:
-        print_key_snippet(k1, k2)
+    if args.show_swift or args.new_mask or args.pack_key or args.new_pack_key:
+        print_key_snippet(k1, k2, p1, p2, eff)
         if not args.code:
             return
 
@@ -161,7 +227,7 @@ def main():
         print(f"授权码 : {token}")
         return
 
-    print_key_snippet(k1, k2)
+    print_key_snippet(k1, k2, p1, p2, eff)
     print("\n进入交互算号模式（输入买家的机器码回车即可出码，输入 q 退出）：")
     while True:
         try:

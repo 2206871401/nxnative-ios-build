@@ -8,6 +8,7 @@ final class ResourcePackManager: ObservableObject {
     @Published var hasRomFS: Bool = false
     @Published var hasShaders: Bool = false
     @Published var hasPSO: Bool = false
+    @Published var awaitingAuthUnlock: Bool = false
     @Published var missingItems: [String] = []
     @Published var localZipPacks: [URL] = []
     @Published var isImporting: Bool = false
@@ -61,12 +62,10 @@ final class ResourcePackManager: ObservableObject {
         let sh = Self.shadersDir
         let bundleRes = Bundle.main.resourceURL
 
-        let marker = String(cString: front_ios_romfs_marker())
         let chain = String(cString: front_ios_expected_msl_chain())
         let mslImgName = "b-\(chain).img"
-        let mslDirName = "b-\(chain)"
 
-        // 1. Check RomFS (Documents/GameData first, then legacy Documents/ and App Bundle)
+        // 1. Strictly check encrypted DMENCFS1 RomFS image (no plaintext romfs/ folder fallback)
         let imgCandidates = [
             gd.appendingPathComponent("romfs.img"),
             gd.appendingPathComponent("RomFS.img"),
@@ -74,41 +73,40 @@ final class ResourcePackManager: ObservableObject {
             docs.appendingPathComponent("RomFS.img"),
         ] + (bundleRes.map { [$0.appendingPathComponent("romfs.img")] } ?? [])
 
-        var foundRom = false
+        var romState: Int32 = 0 // 0=missing/invalid, 1=verified, 2=DMENCFS1 awaiting auth
+        var sawWrongRomFile = false
         for u in imgCandidates where fm.fileExists(atPath: u.path) {
-            if front_ios_romfs_image_valid(u.path) != 0 {
-                foundRom = true
+            let st = front_ios_romfs_image_valid(u.path)
+            if st > 0 {
+                romState = st
                 break
             }
-        }
-        if !foundRom {
-            let dirCandidates = [
-                gd.appendingPathComponent("romfs", isDirectory: true),
-                gd,
-                docs.appendingPathComponent("romfs", isDirectory: true),
-            ] + (bundleRes.map { [$0.appendingPathComponent("romfs", isDirectory: true)] } ?? [])
-            for d in dirCandidates {
-                if fm.fileExists(atPath: d.appendingPathComponent(marker).path) {
-                    foundRom = true
-                    break
-                }
-            }
+            sawWrongRomFile = true
         }
 
-        // 2. Check Metal Shaders (Documents/Shaders/msl, Documents/Shaders, or App Bundle)
+        // 2. Strictly check encrypted DMENCFS1 Metal Shaders image (no loose b-<chain>/ folder fallback)
         let mslBases = [
             sh.appendingPathComponent("msl", isDirectory: true),
             sh,
         ] + (bundleRes.map { [$0.appendingPathComponent("msl", isDirectory: true)] } ?? [])
 
-        var foundShaders = false
+        var mslState: Int32 = 0
+        var sawWrongMslFile = false
         for base in mslBases {
-            if fm.fileExists(atPath: base.appendingPathComponent(mslImgName).path) ||
-                fm.fileExists(atPath: base.appendingPathComponent(mslDirName).path) {
-                foundShaders = true
-                break
+            let p = base.appendingPathComponent(mslImgName)
+            if fm.fileExists(atPath: p.path) {
+                let st = front_ios_msl_image_valid(p.path)
+                if st > 0 {
+                    mslState = st
+                    break
+                }
+                sawWrongMslFile = true
             }
         }
+
+        let foundRom = (romState == 1)
+        let foundShaders = (mslState == 1)
+        let pendingUnlock = (romState == 2 || mslState == 2) && (romState > 0 && mslState > 0)
 
         // 3. Check Offline Metal 4 PSO archive (recommended for 60fps, optional for boot)
         let psoBases = [
@@ -132,13 +130,32 @@ final class ResourcePackManager: ObservableObject {
         }
 
         var missing: [String] = []
-        if !foundRom { missing.append("游戏本体数据 (Documents/GameData)") }
-        if !foundShaders { missing.append("着色器库 (Documents/Shaders/msl/\(mslImgName))") }
+        if !pendingUnlock {
+            if !foundRom {
+                if romState == 2 {
+                    missing.append("游戏本体加密包（需先绑定设备授权）")
+                } else if sawWrongRomFile {
+                    missing.append("游戏本体密钥不匹配或非加密包 (romfs.img)")
+                } else {
+                    missing.append("加密游戏本体 (Documents/GameData/romfs.img)")
+                }
+            }
+            if !foundShaders {
+                if mslState == 2 {
+                    missing.append("着色器加密包（需先绑定设备授权）")
+                } else if sawWrongMslFile {
+                    missing.append("着色器密钥不匹配或非加密包 (\(mslImgName))")
+                } else {
+                    missing.append("加密着色器库 (Documents/Shaders/msl/\(mslImgName))")
+                }
+            }
+        }
 
         let apply = {
             self.hasRomFS = foundRom
             self.hasShaders = foundShaders
             self.hasPSO = foundPSO
+            self.awaitingAuthUnlock = pendingUnlock
             self.missingItems = missing
             self.localZipPacks = detectedZips
         }
@@ -266,9 +283,19 @@ final class ResourcePackManager: ObservableObject {
             }
         })
 
+        // Clean up legacy loose plaintext folders if encrypted images are now present
+        let chain = String(cString: front_ios_expected_msl_chain())
+        if fm.fileExists(atPath: gd.appendingPathComponent("romfs.img").path) {
+            try? fm.removeItem(at: gd.appendingPathComponent("romfs", isDirectory: true))
+        }
+        let mslImg = sh.appendingPathComponent("msl", isDirectory: true).appendingPathComponent("b-\(chain).img")
+        if fm.fileExists(atPath: mslImg.path) {
+            try? fm.removeItem(at: sh.appendingPathComponent("msl", isDirectory: true).appendingPathComponent("b-\(chain)", isDirectory: true))
+        }
+
         Self.excludeFromBackup(gd)
         Self.excludeFromBackup(sh)
-        return "资源包导入完成！原 .zip 压缩包可安全删除以释放存储空间。"
+        return "加密资源包导入完成！原压缩包可安全删除以释放存储空间。"
     }
 
     private func finishImport(message: String, completion: @escaping (Result<String, Error>) -> Void) {

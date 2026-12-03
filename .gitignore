@@ -2,6 +2,7 @@
 private_key.pem
 *.pem
 public_mask.json
+pack_key.json
 __pycache__/
 *.pyc
 out_mods/

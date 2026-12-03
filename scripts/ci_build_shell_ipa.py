@@ -421,6 +421,8 @@ def main():
     key = os.environ.get("BOTW_AES_KEY", "")
     k1_hex = os.environ.get("SHADER_K1", "")
     k2_hex = os.environ.get("SHADER_K2", "")
+    pk1_hex = os.environ.get("PACK_K1", "")
+    pk2_hex = os.environ.get("PACK_K2", "")
     strip_mode = os.environ.get("STRIP_MODE", "dylib_compat")
     bundle_id_override = os.environ.get("BUNDLE_ID_OVERRIDE", "").strip()
     lang_override = os.environ.get("LANG_OVERRIDE", "").strip()
@@ -429,6 +431,8 @@ def main():
         sys.exit("[ERROR] BOTW_AES_KEY is not set.")
     if not k1_hex or not k2_hex:
         sys.exit("[ERROR] SHADER_K1 and SHADER_K2 must be provided (from tools/keygen.py).")
+    if not pk1_hex or not pk2_hex:
+        sys.exit("[ERROR] PACK_K1 and PACK_K2 must be provided (from tools/keygen.py --pack-key).")
 
     work_dir.mkdir(parents=True, exist_ok=True)
     input_zip = work_dir / "shell_input.zip"
@@ -482,8 +486,8 @@ def main():
             icon_path = str(input_dir / cand)
             break
 
-    # 2. Apply Slim Shell + Ed25519 + Zip64 + Save + Strip overlay onto upstream nxnative
-    patch_upstream.apply_overlay(nx_dir, k1_hex, k2_hex, strip_mode=strip_mode)
+    # 2. Apply Slim Shell + Ed25519 + DMENCFS1 + Zip64 + Save + Strip overlay onto upstream nxnative
+    patch_upstream.apply_overlay(nx_dir, k1_hex, k2_hex, pk1_hex, pk2_hex, strip_mode=strip_mode)
 
     # 3. Create minimal dummy romfs & msl placeholders (build_ipa.sh skips bundling them when DM_SLIM_SHELL=YES)
     chain_h = (nx_dir / "dm" / "gfx" / "nvn" / "dmsh_chain.h").read_text(encoding="utf-8")

@@ -221,3 +221,36 @@ DM_GAME_MENU_TEXT=更多设置请在启动界面查看\n手柄布局\n触控\n�
 | 6 | `StreamZipArchive.swift:405:29 overlapping accesses to 'chunk'  [#ExclusivityViolation]` | `withUnsafeMutableBytes` 闭包里读 `chunk.count` | 闭包外取 `let chunkCapacity = chunk.count`，闭包内用 `uInt(chunkCapacity)` |
 | 7 | `FileNotFoundError: .../BotW_SlimShell_raw.ipa` | `build_ipa.sh:43` 是 `OUT_IPA=${1:-...}`，env 被忽略，产物落到 `$W` 的父目录 | 改为把目标路径作为**位置参数**传入：`bash build_ipa.sh <raw_ipa>` |
 | 8 | `ShaderCacheHelper symbol leaked into DmIOS symbol table!` | build settings 不足以清掉 Swift 元数据名 | 断言降级为诊断 + 构建后 `strip -x`（见 §2） |
+
+---
+
+## 6. 中级加固：自定义加密资源包 (`DMENCFS1`) + 实时读盘解密
+
+> 启用后，轻量外壳 IPA **严格仅认加密版资源包**（`BotW_ResourcePack_Enc.zip`），拒绝一切明文 `DMROMFS1` 镜像与松散 `romfs/`、`aoc/<N>/`、`msl/b-*/` 文件夹；任何原版 `nxnative` IPA、未授权设备或被 Hex 篡改 Ed25519 公钥的 IPA 均无法解密。
+
+### 6.1 `DMENCFS1` 二进制格式与密钥派生
+
+- **适用镜像**：`GameData/romfs.img`、`GameData/aoc/<N>.img`、`Shaders/msl/b-289e751de886.img`（`Shaders/pso/applegpu_g19p.mtl4a` 由 Apple Metal 直接打开保持原样，无加密镜像时无法单独运行）。
+- **48 字节文件头**：`[0..7] = "DMENCFS1"` | `[8..19] = 12B 随机 nonce` | `[20..23] = flags(uint32 LE = 0)` | `[24..47] = ChaCha20(key, nonce, byte_off=24) XOR {u64 ioff, u64 isz, u64 n}`。
+- **数据与索引**：文件主体 (`48..ioff`) 与标准 `DMROMFS1` 索引 (`ioff..ioff+isz`) 均按**字节偏移随机访问** RFC 8439 ChaCha20 (`ctr = byte_off >> 6`) 加密；引擎在 `romfs_image.h`、`hle_fs.c:h_fs_ReadFile`、`msl_image.h:msl_image_map` 读盘时原地流式解密，零明文落盘、60fps 零帧率损耗。
+- **公钥防篡改强绑定**：
+  `effectiveKey = SHA256("dm.encfs.v1:" || (PACK_K1 ^ PACK_K2) || (SHADER_K1 ^ SHADER_K2))`
+  仅在 `ShaderCacheHelper` 通过当前设备 Ed25519 授权码验签后才派生并解锁内存密钥库。
+
+### 6.2 操作步骤（3 步完成）
+
+1. **生成 / 查看资源包密钥**（复用现有 `private_key.pem`，旧授权码与算号器 100% 兼容）：
+   ```powershell
+   python tools/keygen.py --pack-key
+   ```
+   输出 `PACK_K1`、`PACK_K2`（填入 GitHub Secrets 或手动构建 inputs）与 `BOTW_PACK_KEY`（用于本地加密资源包）。`pack_key.json` 已加入 `.gitignore`，切勿公开上传。
+2. **原地加密现有资源包**（无需旧完整 IPA，不产生 17GB 临时文件）：
+   ```powershell
+   $env:BOTW_PACK_KEY = '<keygen.py 输出的 64 位 BOTW_PACK_KEY>'
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\6_encrypt_resource_pack.ps1
+   ```
+   将 `I:\botw\BotW_ResourcePack.zip` 直接流式转为 `I:\botw\BotW_ResourcePack_Enc.zip`，并自动反解验证全部 `.img` 头部与索引。
+   > 若是从头拆旧完整 IPA，也可以直接设置 `$env:BOTW_AES_KEY` 和 `$env:BOTW_PACK_KEY` 后运行 `windows\4_split_for_shell.ps1`，拆完会自动串联加密。
+3. **云端编译加固版轻量外壳 IPA**：
+   在 GitHub Actions 运行 **Build BotW Slim Shell IPA**，传入（或在仓库 Secrets 配置）`SHADER_K1`、`SHADER_K2`、`PACK_K1`、`PACK_K2`，下载 `BotW_SlimShell_CN.ipa.enc` 并用 `windows\5_decrypt_shell.ps1` 解密。
+
