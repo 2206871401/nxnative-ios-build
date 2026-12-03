@@ -68,8 +68,9 @@ echo "== 4) aapt2 链接（生成 R.java + 未签 APK）"
 
 echo "== 5) javac 编译 Java"
 find "$HERE/src" "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
-# 注意：-bootclasspath 与 --release 互斥，所以这里用 -source/-target
-javac -encoding UTF-8 -source 17 -target 17 -nowarn -bootclasspath "$PLAT" -classpath "$PLAT" \
+# 注意：JDK 21 下 -bootclasspath 与 -source/-target 17 冲突（"option --boot-class-path not allowed with target 17"）
+# 只用 -classpath 指向 android.jar；android.* 与 R 都从那里解析，java.* 用 JDK 的（我们只用到 API 26 已存在的标准类）
+javac -encoding UTF-8 --release 17 -nowarn -classpath "$PLAT" \
   -d "$OUT/classes" @"$OUT/sources.txt"
 
 echo "== 6) d8 生成 classes.dex"
