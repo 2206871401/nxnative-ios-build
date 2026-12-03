@@ -1,0 +1,107 @@
+name: Build BotW Keygen Android (发授权码工具 APK)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "版本名（versionName）"
+        required: false
+        default: "1.0.0"
+      verify_only:
+        description: "只跑 Java 自检、不打包（true/false）"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  build:
+    name: Build Keygen APK
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Environment probe
+        run: |
+          set -euo pipefail
+          sw_vers -productVersion
+          echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}"
+          which java javac || true
+          java -version 2>&1 | head -3 || true
+          javac -version 2>&1 || true
+          for d in "${ANDROID_HOME:-}" "$HOME/Library/Android/sdk" /usr/local/share/android-sdk; do
+            if [ -n "$d" ] && [ -d "$d" ]; then
+              echo "--- sdk: $d"
+              ls "$d" || true
+              echo "build-tools:"; ls "$d/build-tools" 2>/dev/null || true
+              echo "platforms:";   ls "$d/platforms" 2>/dev/null || true
+            fi
+          done
+
+      - name: Install Android SDK if missing
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+          need_install=1
+          if [ -d "$SDK/build-tools" ] && [ -d "$SDK/platforms" ]; then
+            need_install=0
+          fi
+          if [ "$need_install" = "1" ]; then
+            echo "== 下载 cmdline-tools"
+            mkdir -p "$SDK/cmdline-tools"
+            curl -sSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
+            unzip -q /tmp/cmdtools.zip -d "$SDK/cmdline-tools"
+            mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+            export ANDROID_HOME="$SDK"
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" --licenses > /dev/null || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" \
+              "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          ls "$SDK/build-tools" "$SDK/platforms"
+
+      - name: Inject private key as XOR mask
+        env:
+          KEYGEN_PRIV_HEX: ${{ secrets.KEYGEN_PRIV_HEX }}
+        run: |
+          set -euo pipefail
+          python3 android_keygen/tools/inject_key.py
+          echo "--- EmbeddedKey.java ---"
+          cat android_keygen/src/org/nxnative/botwkeygen/EmbeddedKey.java
+
+      - name: Java Ed25519 self-test (must match keygen.py byte-for-byte)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/jvmtest
+          javac -encoding UTF-8 --release 17 -d /tmp/jvmtest \
+            android_keygen/src/org/nxnative/botwkeygen/Ed25519.java \
+            android_keygen/src/org/nxnative/botwkeygen/KeyStore.java \
+            android_keygen/src/org/nxnative/botwkeygen/EmbeddedKey.java \
+            android_keygen/tests/org/nxnative/botwkeygen/Ed25519Vectors.java
+          java -cp /tmp/jvmtest org.nxnative.botwkeygen.Ed25519Vectors
+
+      - name: Build signed APK
+        if: ${{ inputs.verify_only != 'true' }}
+        env:
+          APP_VERSION: ${{ inputs.app_version }}
+        run: |
+          set -euo pipefail
+          chmod +x android_keygen/build_apk.sh
+          bash android_keygen/build_apk.sh
+
+      - name: Upload artifact
+        if: ${{ inputs.verify_only != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: BotW_Keygen_Android
+          path: android_keygen/BotW_Keygen_Android.apk
+          if-no-files-found: error
+          retention-days: 30
