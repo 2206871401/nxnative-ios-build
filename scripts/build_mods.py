@@ -170,7 +170,7 @@ def run_unit_tests():
     tests = [
         (MODS_DIR / "CombatRush", ["test_core.c", "test_blink_plan.c", "test_early_exit.c"]),
         (MODS_DIR / "ForwardSlide", ["test_core.c"]),
-        (MODS_DIR / "FlyingRaijin", ["test_flying_core.c", "test_hook_chain.c", "test_selection_memory.c"]),
+        (MODS_DIR / "FlyingRaijin", ["test_flying_core.c", "test_hook_chain.c", "test_selection_memory.c", "test_sword_beam.c"]),
     ]
     for d, files in tests:
         for f in files:
@@ -229,7 +229,7 @@ def main():
         MODS_DIR / "FlyingRaijin" / "BotWFlyingRaijin.m",
         fr_out,
         "@executable_path/Frameworks/BotWFlyingRaijin.dylib",
-        cur_ver="0.6.0",
+        cur_ver="0.7.0",
     )
 
     # 4. Run C unit tests

@@ -6,6 +6,7 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -16,6 +17,8 @@
 #include "NativeProfile.h"
 #include "TravelProfile.h"
 #include "SelectionMemory.h"
+#include "SwordBeamProfile.h"
+#include "SwordBeamCore.h"
 
 #define FR_NORMAL_VTABLE 0x1cd60a0u
 #define FR_UI_VTABLE 0x1cf51d8u
@@ -76,12 +79,78 @@ static id frActiveObserver,frInactiveObserver;
 #include "HostBinding.h"
 #include "BlueFlame.h"
 
+static uint8_t frU8(const void *p,size_t off) {return *((const uint8_t *)p+off);}
+static void (*frOriginalBeamCalc)(void *);
+static _Atomic(bool) frBeamReady,frBeamActivePub;
+static _Atomic(unsigned) frBeamBadRVA,frBeamStatus;
+static _Atomic(unsigned) frBeamCalcs,frBeamSeen,frBeamRejected,frBeamChases,frBeamMarks;
+static _Atomic(float) frBeamPublishedPos[3];
+static os_unfair_lock frBeamLock=OS_UNFAIR_LOCK_INIT;
+static FRBeamState frBeam;
+static uint64_t frTickSeq;
+
 static void frNote(unsigned code) {
     atomic_store_explicit(&frLastEvent,code,memory_order_relaxed);
     atomic_fetch_add_explicit(&frEventSerial,1,memory_order_release);
 }
 static void frPublish(_Atomic(float) out[3],FRVec3 p) {
     atomic_store(out,p.x);atomic_store(out+1,p.y);atomic_store(out+2,p.z);
+}
+static void frBeamCalc(void *beam) {
+    if(frOriginalBeamCalc)frOriginalBeamCalc(beam);
+    if(!atomic_load_explicit(&frEnabled,memory_order_acquire))return;
+    atomic_fetch_add_explicit(&frBeamCalcs,1,memory_order_relaxed);
+    if(!frMapped((uintptr_t)beam,FR_BEAM_FLAGS_OFFSET+4u,VM_PROT_READ))return;
+    FRVec3 bpos={frFloat(beam,FR_BEAM_MTX_OFFSET+0x0cu),
+                 frFloat(beam,FR_BEAM_MTX_OFFSET+0x1cu),
+                 frFloat(beam,FR_BEAM_MTX_OFFSET+0x2cu)};
+    bool killed=(frU8(beam,FR_BEAM_FLAGS_OFFSET)&FR_BEAM_FLAG_KILLED)!=0;
+    uint64_t now=frNow();
+    os_unfair_lock_lock(&frBeamLock);
+    FRBeamCalcEvent ev=FRBeamOnCalc(&frBeam,(uintptr_t)beam,bpos,killed,now);
+    bool active=frBeam.active;
+    FRVec3 pubPos=frBeam.lastBeamPos;
+    os_unfair_lock_unlock(&frBeamLock);
+    if(ev==FR_BEAM_CALC_STARTED)atomic_fetch_add_explicit(&frBeamSeen,1,memory_order_relaxed);
+    else if(ev==FR_BEAM_CALC_REJECTED)atomic_fetch_add_explicit(&frBeamRejected,1,memory_order_relaxed);
+    atomic_store_explicit(&frBeamActivePub,active,memory_order_relaxed);
+    if(active && FRFinite(pubPos))frPublish(frBeamPublishedPos,pubPos);
+}
+/* Optional Master Sword Beam linkage. Never blocks core FlyingRaijin install. */
+static void frBindSwordBeam(uintptr_t base) {
+    atomic_store(&frBeamReady,false);atomic_store(&frBeamBadRVA,0);
+    for(unsigned i=0;i<sizeof FR_BEAM_SIGNATURES/sizeof FR_BEAM_SIGNATURES[0];i++) {
+        const FRBeamSignature *s=FR_BEAM_SIGNATURES+i;
+        if(!frMapped(base+s->rva,s->length,VM_PROT_READ|VM_PROT_EXECUTE) ||
+           memcmp((void *)(base+s->rva),s->bytes,s->length)) {
+            atomic_store(&frBeamBadRVA,s->rva);atomic_store(&frBeamStatus,1);return;
+        }
+    }
+    if(!frMapped(base+FR_BEAM_PROFILE_ENTRY_RVA,0x20,VM_PROT_READ) ||
+       !frMapped(base+FR_BEAM_PROFILE_NAME_RVA,5,VM_PROT_READ) ||
+       memcmp((const void *)(base+FR_BEAM_PROFILE_NAME_RVA),"Beam",5) ||
+       frPtr((void *)(base+FR_BEAM_PROFILE_ENTRY_RVA),0)!=base+FR_BEAM_PROFILE_NAME_RVA ||
+       frPtr((void *)(base+FR_BEAM_PROFILE_ENTRY_RVA),0x10)!=base+FR_BEAM_ACTOR_CREATE_RVA) {
+        atomic_store(&frBeamBadRVA,FR_BEAM_PROFILE_ENTRY_RVA);
+        atomic_store(&frBeamStatus,2);return;
+    }
+    uintptr_t vt=base+FR_BEAM_ACTOR_VTABLE_RVA;
+    uintptr_t calcCell=vt+FR_BEAM_VT_CALC_OFFSET;
+    if(!frMapped(vt,FR_BEAM_VT_CALC_OFFSET+8u,VM_PROT_READ) ||
+       !frMapped(calcCell,8,VM_PROT_READ|VM_PROT_WRITE) ||
+       frPtr((void *)vt,FR_BEAM_VT_DTOR_OFFSET)!=base+FR_BEAM_ACTOR_DTOR_RVA ||
+       frPtr((void *)vt,FR_BEAM_VT_INIT_OFFSET)!=base+FR_BEAM_ACTOR_INIT_RVA ||
+       frPtr((void *)vt,FR_BEAM_VT_CALC_OFFSET)!=base+FR_BEAM_ACTOR_CALC_RVA) {
+        atomic_store(&frBeamBadRVA,FR_BEAM_ACTOR_VTABLE_RVA);
+        atomic_store(&frBeamStatus,3);return;
+    }
+    uintptr_t expected=base+FR_BEAM_ACTOR_CALC_RVA;
+    frOriginalBeamCalc=(void *)expected;
+    if(!atomic_compare_exchange_strong((_Atomic(uintptr_t) *)calcCell,&expected,(uintptr_t)frBeamCalc)) {
+        atomic_store(&frBeamStatus,4);return;
+    }
+    atomic_store(&frBeamStatus,5);
+    atomic_store_explicit(&frBeamReady,true,memory_order_release);
 }
 static bool frFingerprint(uintptr_t base,unsigned off,const unsigned char *bytes,size_t n) {
     if(!frMapped(base+off,n,VM_PROT_READ|VM_PROT_EXECUTE) || memcmp((void *)(base+off),bytes,n)) {
@@ -269,21 +338,57 @@ static void frPost(void *actor) {
     bool allowed=blocked==0;
     atomic_store(&frBlockReason,blocked);
     bool down=(held&FR_BUTTON_L)!=0;
-    if(down && !frPreviousL) {
+    bool freshL=down && !frPreviousL;
+    if(freshL) {
         atomic_store(&frPressRune,rune);atomic_store(&frPressBlock,blocked);
         atomic_fetch_add(&frLPresses,1);
     }
     frPreviousL=down;
+    uint64_t session=((uintptr_t)actor ^ (atomic_load(&frWorldEpoch)<<32));
+    FRVec3 playerFwd={frFloat(actor,0x3a0),0.0f,frFloat(actor,0x3c0)};
+    FRBeamAction beamAct={0};
+    if(atomic_load_explicit(&frBeamReady,memory_order_acquire)) {
+        bool beamCtx=foreground && normal && !menu && !stale;
+        os_unfair_lock_lock(&frBeamLock);
+        FRBeamUpdatePlayerContext(&frBeam,now,++frTickSeq,session,held,beamCtx,
+                                  rune==FR_RUNE_ID,pos,playerFwd);
+        beamAct=FRBeamStepPlayer(&frBeam,now,allowed,blocked,freshL,
+                                 frCore.pending || frCore.placing);
+        bool bActive=frBeam.active;
+        FRVec3 bPub=frBeam.lastBeamPos;
+        os_unfair_lock_unlock(&frBeamLock);
+        atomic_store_explicit(&frBeamActivePub,bActive,memory_order_relaxed);
+        if(bActive && FRFinite(bPub))frPublish(frBeamPublishedPos,bPub);
+    }
     FRVec3 root={frFloat(actor,0x3a4),frFloat(actor,0x3b4),frFloat(actor,0x3c4)};
     bool proof=ownQueue && frSawQueue && !busy && frOwnQueuedTransform(actor) &&
-        FRFinite(root) && FRDistance2(root,frCore.destination)<=0.05*0.05;
-    FRFrame f={.now=now,.session=((uintptr_t)actor ^ (atomic_load(&frWorldEpoch)<<32)),
-        .held=held,.position=pos,.allowed=allowed,.selected=rune==FR_RUNE_ID,
+        FRFinite(root) && FRDistance2(root,frCore.destination)<=
+            (double)FR_CONFIRM_DISTANCE*FR_CONFIRM_DISTANCE;
+    FRFrame f={.now=now,.session=session,
+        .held=held,.position=pos,.allowed=allowed,
+        .selected=(rune==FR_RUNE_ID) && !beamAct.consumeL,
         .syncConfirmed=proof,.syncTicket=frCore.ticket,
         .warpFailed=ownQueue && busy && !frOwnQueuedTransform(actor)};
     FRResult r=FRUpdate(&frCore,f);
     if(r.anchorCleared)frNote(30u+(unsigned)r.reason);
     if(r.cancelOwnedWarp){frCancelOwnedWarp();frSawQueue=false;frNote(20u+(unsigned)r.reason);}
+    if(r.command==FR_NONE && !frCore.pending && !frCore.placing) {
+        if(beamAct.kind==FR_BEAM_ACT_SET_ANCHOR) {
+            if(FRSetAnchor(&frCore,now,beamAct.destination)) {
+                atomic_fetch_add(&frBeamMarks,1);frNote(5);
+            }
+        } else if(beamAct.kind==FR_BEAM_ACT_CHASE_WARP ||
+                  beamAct.kind==FR_BEAM_ACT_ANCHOR_AND_WARP) {
+            if(beamAct.kind==FR_BEAM_ACT_ANCHOR_AND_WARP &&
+               FRSetAnchor(&frCore,now,beamAct.destination)) {
+                atomic_fetch_add(&frBeamMarks,1);
+            }
+            if(allowed) {
+                r=FRRequestWarpTo(&frCore,now,pos,beamAct.destination);
+                if(r.command==FR_QUEUE_WARP)atomic_fetch_add(&frBeamChases,1);
+            }
+        }
+    }
     if(r.command==FR_PLACE) {
         bool ok=FRAcknowledgePlacement(&frCore,r.ticket,now,FRFinite(r.destination));
         frNote(ok?1:101);
@@ -609,6 +714,7 @@ __attribute__((noinline)) static void frTryInstall(void) {
             goto retry;
         }
     }
+    frBindSwordBeam(base);
     atomic_store_explicit(&frEnabled,true,memory_order_release);
     atomic_store(&frPhase,2);atomic_store(&frInstallReason,100);return;
 reject:atomic_store(&frInstallReason,reason);atomic_store(&frPhase,3);return;
@@ -638,10 +744,14 @@ static void frReport(void) {
         atomic_load(&frBlueBadRVA),atomic_load(&frBlueAttempts),atomic_load(&frBlueEmits),
         atomic_load(&frBlueStarts),atomic_load(&frBlueStops),atomic_load(&frBlueStale),atomic_load(&frBlueKey));
     uint64_t selection=atomic_load(&frSelectionState);
-    frLog(@"selection_wanted=%u selection_pending=%u selection_busy=%u rune_reloads=%u rune_restores=%u rune_restore_failures=%u last_loaded_rune=%d",
+    frLog(@"selection_wanted=%u selection_pending=%u selection_busy=%u rune_reloads=%u rune_restores=%u rune_restore_failures=%u last_loaded_rune=%d beam_ready=%u beam_status=%u beam_bad_rva=0x%x beam_active=%u beam_calcs=%u beam_seen=%u beam_rejected=%u beam_chases=%u beam_marks=%u beam_pos=(%.2f,%.2f,%.2f)",
         !!(selection&FR_SEL_WANT),!!(selection&FR_SEL_PENDING),!!(selection&FR_SEL_BUSY),
         atomic_load(&frRuneReloads),atomic_load(&frRuneRestores),atomic_load(&frRuneRestoreFailures),
-        atomic_load(&frRuneLoaded));
+        atomic_load(&frRuneLoaded),
+        atomic_load(&frBeamReady),atomic_load(&frBeamStatus),atomic_load(&frBeamBadRVA),
+        atomic_load(&frBeamActivePub),atomic_load(&frBeamCalcs),atomic_load(&frBeamSeen),
+        atomic_load(&frBeamRejected),atomic_load(&frBeamChases),atomic_load(&frBeamMarks),
+        atomic_load(frBeamPublishedPos),atomic_load(frBeamPublishedPos+1),atomic_load(frBeamPublishedPos+2));
 }
 __attribute__((constructor)) static void frLoad(void) {
     @autoreleasepool {
@@ -654,9 +764,10 @@ __attribute__((constructor)) static void frLoad(void) {
             NSURL *documents=[[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
             NSURL *log=[documents URLByAppendingPathComponent:@"BotWFlyingRaijin.log"];
             frFile=fopen(log.path.fileSystemRepresentation,"a");
-            frLog(@"[BotWFlyingRaijin] attack-trigger & fast-travel-memory 0.6 loaded %@",NSDate.date);
-            frLog(@"New native rune ID 8 / 飞雷神; fresh L only when selected. Radius 80.0; TTL 60s. Allowed during traversal, melee attacks (PlayerAttack with clean Fall leave), flurry rush and bullet-time. Teleports use original queued warp and readback. No fabricated input, no _fill call, no slot 70 hook.");
-            frLog(@"events: 1=placed 2=queued 3=swap-confirmed 4=rune-list-appended 101=anchor-commit-failed 102=Fall-transition-failed 103=queue-rejected; 20+reason=cancel 30+reason=expiry. phase: 0=waiting 1=installing 2=installed 3=refused.");
+            frLog(@"[BotWFlyingRaijin] sword-beam-linkage 0.7 loaded %@",NSDate.date);
+            frLog(@"New native rune ID 8 / 飞雷神; fresh L only when selected. Radius 200.0; TTL 60s. Allowed during traversal, melee attacks (PlayerAttack with clean Fall leave), flurry rush and bullet-time. Teleports use original queued warp and readback. No fabricated input, no _fill call, no slot 70 hook.");
+            frLog(@"Sword Beam linkage (Scheme C, vanilla full-heart R throw): hooks Beam vtable slot 69 (0x1c3cc28+0x228, RW data only). Mid-flight L chase-warps to beam (pullback <=1.35m + 0.30m Y) and marks departure as retreat anchor; beam impact/end places blue-flame anchor at safe landing point. beam_status: 0=unbound 1=sig-mismatch 2=profile-mismatch 3=vtable-mismatch 4=cas-retry 5=ready.");
+            frLog(@"events: 1=placed 2=queued 3=swap-confirmed 4=rune-list-appended 5=beam-anchor-placed 101=anchor-commit-failed 102=Fall-transition-failed 103=queue-rejected; 20+reason=cancel 30+reason=expiry. phase: 0=waiting 1=installing 2=installed 3=refused.");
             frLog(@"block: 0=allowed 1=background 2=rune-wheel-open 3=no-normal-AI 4=timing-gap 5=not-traversal-or-attack 8=foreign-warp. Close the rune wheel, release L and press again; first L stores coordinates, subsequent L requests return.");
             frLog(@"UI uses the existing Obj_Camera stock icon for ID8. Restored capture-part adapters; no FS hooks or custom texture. ui_rows should equal vanilla_rows+1. icon_status=3 means request issued, not GPU-rendered confirmation.");
             frLog(@"Session selection survives map fast-travel, shrine warps, and saved-rune reloads even when overworld warps bypass UI unload/reload. Only explicit rune-wheel choices clear ID8. Restoration uses the native runtime setter; save-data values are not modified.");

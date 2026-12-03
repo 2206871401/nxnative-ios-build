@@ -8,12 +8,12 @@
 #include <math.h>
 #include <string.h>
 
-#define FR_RADIUS 80.0f
+#define FR_RADIUS 200.0f
 #define FR_LIFETIME_NS UINT64_C(60000000000)
 #define FR_PENDING_NS UINT64_C(1000000000)
 #define FR_MAX_PENDING_TICKS 8u
 #define FR_BUTTON_L (UINT64_C(1) << 6)
-#define FR_CONFIRM_DISTANCE 0.05f
+#define FR_CONFIRM_DISTANCE 0.50f
 
 typedef struct { float x,y,z; } FRVec3;
 typedef enum { FR_NONE, FR_PLACE, FR_QUEUE_WARP, FR_SWAP_CONFIRMED } FRCommand;
@@ -53,7 +53,8 @@ static inline double FRDistance2(FRVec3 a, FRVec3 b) {
     return x*x+y*y+z*z;
 }
 static inline bool FRInside(FRVec3 a,FRVec3 b) {
-    return FRFinite(a) && FRFinite(b) && FRDistance2(a,b)<=80.0*80.0;
+    return FRFinite(a) && FRFinite(b) &&
+           FRDistance2(a,b)<=(double)FR_RADIUS*(double)FR_RADIUS;
 }
 /* Keep horizontal facing, discard wall/glider roll and pitch. Native Fall
  * cleanup and the synchronized warp still own the actual physics changes. */
@@ -83,6 +84,23 @@ static inline bool FRAcknowledgePlacement(FRCore *s,uint64_t ticket,
        now<s->requestTime || now-s->requestTime>=FR_PENDING_NS)
         return false;
     s->hasAnchor=true;s->anchor=s->destination;s->created=now;return true;
+}
+/* Commit a validated external anchor (e.g. sword beam impact point) with fresh TTL. */
+static inline bool FRSetAnchor(FRCore *s,uint64_t now,FRVec3 anchor) {
+    if(!s->initialized || s->pending || s->placing || !FRFinite(anchor))return false;
+    s->hasAnchor=true;s->anchor=anchor;s->created=now;return true;
+}
+/* Queue a direct warp to an external target (e.g. live sword beam). Upon warp
+ * confirmation, FRUpdate commits oldPosition as the new retreat anchor. */
+static inline FRResult FRRequestWarpTo(FRCore *s,uint64_t now,FRVec3 from,FRVec3 to) {
+    FRResult r;memset(&r,0,sizeof r);
+    if(!s->initialized || s->pending || s->placing || !FRInside(from,to))return r;
+    if(++s->ticket==0)++s->ticket;
+    s->pending=true;s->pendingTicks=0;s->requestTime=now;
+    s->oldPosition=from;s->destination=to;
+    r.command=FR_QUEUE_WARP;r.ticket=s->ticket;
+    r.destination=to;r.oldPosition=from;
+    return r;
 }
 /* A native queue rejection leaves the original valid anchor in place. */
 static inline bool FRRejectQueue(FRCore *s,uint64_t ticket) {
@@ -134,7 +152,7 @@ static inline FRResult FRUpdate(FRCore *s,FRFrame f) {
                 (double)FR_CONFIRM_DISTANCE*FR_CONFIRM_DISTANCE) {
             r.command=FR_SWAP_CONFIRMED;r.ticket=s->ticket;
             r.destination=s->oldPosition;r.oldPosition=s->destination;
-            s->anchor=s->oldPosition;s->created=f.now;
+            s->hasAnchor=true;s->anchor=s->oldPosition;s->created=f.now;
             s->pending=false;s->pendingTicks=0;return r;
         }
         if(++s->pendingTicks>=FR_MAX_PENDING_TICKS ||
