@@ -55,12 +55,11 @@ jobs:
       - name: Verify embedded key against keygen.py tokens
         run: |
           set -euo pipefail
-          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          # 顶层语句只允许出现在名为 main.swift 的文件里（多文件编译时的规则）
+          # 自检必须编成 macOS 主机二进制：用 iOS SDK 编出来的东西在 macOS 上会被 SIGKILL(137)。
+          # 另外顶层语句只允许出现在名为 main.swift 的文件里（多文件编译规则）。
           mkdir -p /tmp/kgen
           cp keygen_app/tests/TokenTests.swift /tmp/kgen/main.swift
-          xcrun --sdk iphoneos swiftc \
-            -target arm64-apple-ios16.0 -sdk "$SDK" -Onone \
+          xcrun swiftc -Onone \
             keygen_app/Sources/EmbeddedKey.swift \
             keygen_app/Sources/KeygenSigner.swift \
             /tmp/kgen/main.swift \
